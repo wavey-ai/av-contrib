@@ -1256,6 +1256,40 @@ struct Args {
     )]
     relay_video_gso_pace_mbps: u64,
 
+    /// rm/smooth: a large part's datagrams (sources, then repair; every
+    /// lane) leave evenly over this fraction of the part's own duration,
+    /// from a thread of their own woken every millisecond, so that the
+    /// contributor's output is close to constant rate instead of a burst of
+    /// a few ms per part (which, not the rate, stalled Linode's virtual NIC:
+    /// egress-iso). 0.8 spreads a 41.7 ms 4K part over 33 ms. No qdisc is
+    /// needed. 0 sends every part at once, as before (with
+    /// `--relay-video-gso-pace-mbps`). Large is by size only
+    /// (`--relay-video-smooth-min-datagrams`), never by media kind; needs
+    /// `--relay-source-first`, `--relay-send-batch` and class lanes.
+    #[arg(
+        long,
+        env = "AV_RELAY_VIDEO_SMOOTH_FRACTION",
+        default_value_t = av_contrib::smooth_send::DEFAULT_FRACTION
+    )]
+    relay_video_smooth_fraction: f64,
+
+    /// rm/smooth: a part of more datagrams than this (sources and repair)
+    /// is spread; a smaller one leaves at once, exactly as before.
+    #[arg(
+        long,
+        env = "AV_RELAY_VIDEO_SMOOTH_MIN_DATAGRAMS",
+        default_value_t = av_contrib::smooth_send::DEFAULT_MIN_DATAGRAMS
+    )]
+    relay_video_smooth_min_datagrams: usize,
+
+    /// rm/smooth: the smooth sender's tick in µs (50-5,000): each lane gets
+    /// a slice of each large part this often. 250 µs: p99 1.7x the mean per
+    /// ms; 1,000 µs: 2.1x, but slices four times larger, which every
+    /// forwarder forwards in larger GSO messages (class threads in process
+    /// 78 % against 110 % for three nodes at 247 Mbit/s).
+    #[arg(long, env = "AV_RELAY_VIDEO_SMOOTH_TICK_US", default_value_t = av_contrib::smooth_send::DEFAULT_TICK_US)]
+    relay_video_smooth_tick_us: u64,
+
     /// Recover each AEP1 epoch once: the LL-HLS worker's FEC receiver hands
     /// every completed epoch to the SoundKit v2 normaliser of the mesh lane,
     /// which then only re-frames it. With `false` the normaliser runs its own
@@ -2560,6 +2594,15 @@ impl RelayLane {
         }
     }
 
+    /// The ledger counter of `socket` (one of the lane's two).
+    fn sent_counter(&self, socket: &Arc<UdpSocket>) -> Arc<AtomicU64> {
+        if self.video.as_ref().is_some_and(|video| Arc::ptr_eq(socket, video)) {
+            Arc::clone(&self.video_sent)
+        } else {
+            Arc::clone(&self.backlog.sent)
+        }
+    }
+
     fn class_socket(&self, class: PublicationClass) -> (&Arc<UdpSocket>, SocketAddr) {
         match (class, &self.video) {
             (PublicationClass::Video, Some(video)) => (video, self.video_peer_addr),
@@ -2675,6 +2718,113 @@ impl RelayDirectLanes {
 /// `--relay-video-gso-pace-mbps` in bytes per second of payload.
 fn video_gso_pace_bytes_per_second(args: &Args) -> u64 {
     args.relay_video_gso_pace_mbps.saturating_mul(1_000_000) / 8
+}
+
+/// rm/smooth: the smooth sender of `--relay-video-smooth-fraction`, when
+/// it is on and the lanes it needs are (source first over batched sends,
+/// class lanes); said once at start, with why it is off.
+fn start_smoother(
+    args: &Args,
+    classes: ClassLaneSettings,
+    video_gso: &Arc<AtomicBool>,
+    limits: udp_batch::GsoLimits,
+) -> Result<Option<av_contrib::smooth_send::Smoother>> {
+    use av_contrib::smooth_send::{SmoothConfig, Smoother};
+    let Some(config) = SmoothConfig::new(
+        args.relay_video_smooth_fraction,
+        args.relay_video_smooth_min_datagrams,
+    ) else {
+        info!("video smoothing off (--relay-video-smooth-fraction 0): large parts leave at once");
+        return Ok(None);
+    };
+    if !(args.relay_send_batch && args.relay_source_first && classes.enabled()) {
+        warn!(
+            send_batch = args.relay_send_batch,
+            source_first = args.relay_source_first,
+            class_lanes = classes.enabled(),
+            "video smoothing off: it needs --relay-send-batch, --relay-source-first and --relay-class-lanes"
+        );
+        return Ok(None);
+    }
+    av_contrib::smooth_send::set_tick_us(args.relay_video_smooth_tick_us);
+    let smoother = Smoother::start(config, Arc::clone(video_gso), limits)
+        .context("failed to start the smooth sender's thread")?;
+    info!(
+        fraction = config.fraction,
+        min_datagrams = config.min_datagrams,
+        tick_us = av_contrib::smooth_send::tick().as_micros() as u64,
+        "video smoothing on: each part of more than min_datagrams datagrams leaves evenly over fraction of its duration, paced in user space (no qdisc needed)"
+    );
+    Ok(Some(smoother))
+}
+
+/// A part's duration, from its object's `duration-us` metadata.
+fn object_duration(object: &MediaObject) -> Option<Duration> {
+    let value = object.metadata().get("duration-us")?;
+    let micros: u64 = std::str::from_utf8(value).ok()?.trim().parse().ok()?;
+    (micros > 0).then(|| Duration::from_micros(micros))
+}
+
+/// What one lane hears of its job on the smooth sender's thread: it counts
+/// what went to the kernel (the lane's ledger, the telemetry) and journals
+/// the part's first datagram and its sources' hand-over, as the direct send
+/// does.
+struct SmoothLaneSink {
+    telemetry: Arc<IngestTelemetry>,
+    sent: Arc<AtomicU64>,
+    sources: usize,
+    part: Option<(u64, u64)>,
+    peer: SocketAddr,
+    stage: Option<HopStage>,
+    sent_first: Arc<AtomicBool>,
+}
+
+impl av_contrib::smooth_send::JobSink for SmoothLaneSink {
+    fn sent(&mut self, first: usize, wires: &[Bytes], gso_messages: usize) {
+        self.sent.fetch_add(wires.len() as u64, Ordering::Release);
+        for (index, wire) in wires.iter().enumerate() {
+            let role = if first + index < self.sources {
+                MediaDatagramRole::Source
+            } else {
+                MediaDatagramRole::Repair
+            };
+            self.telemetry
+                .record_relay_session_send_success(role, wire.len() as u64);
+        }
+        if gso_messages > 0 {
+            self.telemetry
+                .relay_gso_messages
+                .fetch_add(gso_messages as u64, Ordering::Relaxed);
+            self.telemetry
+                .relay_gso_datagrams
+                .fetch_add(wires.len() as u64, Ordering::Relaxed);
+        }
+        if !self.sent_first.swap(true, Ordering::AcqRel) {
+            journal_part_hop(self.part, HopStage::SentFirst, Some(self.peer));
+        }
+        if first + wires.len() >= self.sources {
+            if let Some(stage) = self.stage.take() {
+                journal_part_hop(self.part, stage, Some(self.peer));
+            }
+        }
+    }
+
+    fn finished(&mut self, end: av_contrib::smooth_send::JobEnd) {
+        use av_contrib::smooth_send::JobEnd;
+        match end {
+            JobEnd::Done => {}
+            JobEnd::Expired { left } => {
+                self.telemetry.record_relay_session_send_error(MediaDatagramRole::Source);
+                self.telemetry
+                    .relay_expired_symbols
+                    .fetch_add(left as u64, Ordering::Relaxed);
+            }
+            JobEnd::Failed { left, error } => {
+                self.telemetry.record_relay_session_send_error(MediaDatagramRole::Source);
+                debug!(%error, left, peer = %self.peer, "smoothed part refused by the kernel");
+            }
+        }
+    }
 }
 
 /// Node id of direct lane `index`.
@@ -3080,6 +3230,11 @@ struct RelaySessionPublisher {
     video_gso_limits: udp_batch::GsoLimits,
     /// `--relay-video-gso-pace-mbps` in bytes per second (0: unpaced).
     video_gso_pace_bytes_per_second: u64,
+    /// rm/smooth: the sender that spreads each large part's datagrams over
+    /// `--relay-video-smooth-fraction` of its duration (`None`: off).
+    smoother: Option<av_contrib::smooth_send::Smoother>,
+    /// rm/smooth: each stream's mean part size lately.
+    part_sizes: av_contrib::smooth_send::PartSizes,
     /// `--relay-audio-inline`: an audio part's lanes are each handed their
     /// symbols without waiting, one after the other, with no join.
     audio_inline: bool,
@@ -3314,6 +3469,15 @@ impl RelaySessionPublisher {
             !parse_rendition_groups(&args.relay_demand_renditions)?.is_empty(),
             Arc::clone(&part_store),
         );
+        let video_gso = Arc::new(AtomicBool::new(
+            args.relay_send_batch && args.relay_video_gso,
+        ));
+        let video_gso_limits = udp_batch::GsoLimits::new(
+            usize::from(args.relay_video_gso_segments),
+            classes.video_pacing_bytes_per_second,
+        )
+        .paced(video_gso_pace_bytes_per_second(args));
+        let smoother = start_smoother(args, classes, &video_gso, video_gso_limits)?;
         Ok(Some(Self {
             encoders,
             source_encoders,
@@ -3323,15 +3487,11 @@ impl RelaySessionPublisher {
             secondary_seed_source: args.relay_secondary_seed_source,
             direct,
             send_batch: args.relay_send_batch,
-            video_gso: Arc::new(AtomicBool::new(
-                args.relay_send_batch && args.relay_video_gso,
-            )),
-            video_gso_limits: udp_batch::GsoLimits::new(
-                usize::from(args.relay_video_gso_segments),
-                classes.video_pacing_bytes_per_second,
-            )
-            .paced(video_gso_pace_bytes_per_second(args)),
+            video_gso,
+            video_gso_limits,
             video_gso_pace_bytes_per_second: video_gso_pace_bytes_per_second(args),
+            smoother,
+            part_sizes: av_contrib::smooth_send::PartSizes::default(),
             audio_inline: args.relay_audio_inline,
             repair_both_lanes: args.relay_repair_both_lanes,
             audio_copies: args.relay_audio_copies,
@@ -4025,6 +4185,40 @@ impl RelaySessionPublisher {
             }
         };
 
+        // rm/smooth: a large part leaves every lane evenly over a fraction
+        // of its duration, from the smooth sender; by size only.
+        let planned = |sources: bool, repair: bool| {
+            usize::from(sources) * source_count + usize::from(repair) * repair_count
+        };
+        if let (Some(smoother), false, Some(duration)) =
+            (self.smoother.as_ref(), hot, object_duration(object))
+        {
+            let primary_planned = planned(true, primary_repair);
+            let secondary_planned = self
+                .secondary
+                .as_ref()
+                .map_or(0, |_| planned(secondary_sources, secondary_repair));
+            if smoother.config().applies(primary_planned.max(secondary_planned)) {
+                return self
+                    .publish_smoothed(
+                        smoother,
+                        &encoded,
+                        early_repair,
+                        sources,
+                        (primary_planned, secondary_planned),
+                        (primary_repair, secondary_sources),
+                        duration,
+                        part,
+                        class,
+                        expires,
+                        journal_hop,
+                        sent_first,
+                        encode_time,
+                    )
+                    .await;
+            }
+        }
+
         // The source symbols.
         let (mut primary_result, mut secondary_result) = if hot {
             let primary = self.hand_lane_wires(
@@ -4238,6 +4432,149 @@ impl RelaySessionPublisher {
                         secondary_result = Err(error);
                     }
                 }
+            }
+        }
+        self.telemetry
+            .record_relay_session_stage_duration(RelayPipelineStage::Encode, encode_time);
+        self.settle_lanes(
+            primary_result,
+            secondary_result,
+            expires,
+            RelayPublishOutcome {
+                announcement: encoded.announcement.clone(),
+                source_symbols: source_count,
+                repair_symbols: repair_count,
+            },
+        )
+    }
+
+    /// rm/smooth: hand each lane its job on the smooth sender (sources now,
+    /// repair when computed) and return without waiting for them to leave:
+    /// the next part is not held behind this one's spread. The lanes'
+    /// outcomes are their hand-over; what the sender cannot send by the
+    /// deadline is counted there (`relay_expired_symbols`, `relay_smooth`).
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_smoothed(
+        &self,
+        smoother: &av_contrib::smooth_send::Smoother,
+        encoded: &Arc<av_contrib::source_first::SourcePart>,
+        early_repair: Option<tokio::task::JoinHandle<(relay_session::Result<Vec<Bytes>>, Duration)>>,
+        sources: Vec<(MediaDatagramRole, Bytes)>,
+        (primary_planned, secondary_planned): (usize, usize),
+        (primary_repair, secondary_sources): (bool, bool),
+        duration: Duration,
+        part: Option<(u64, u64)>,
+        class: PublicationClass,
+        expires: MediaDeadline,
+        journal_hop: &impl Fn(HopStage, Option<SocketAddr>),
+        sent_first: Arc<AtomicBool>,
+        mut encode_time: Duration,
+    ) -> Result<RelayPublishOutcome> {
+        use av_contrib::smooth_send::{Job, RepairSlot};
+        let source_count = sources.len();
+        let repair_count = encoded.repair_count() as usize;
+        let part_bytes = encoded.envelope().len();
+        let mean_bytes = part.map_or(0.0, |(stream, _)| self.part_sizes.observe(stream, part_bytes));
+        let window = smoother.config().window_for(duration, part_bytes, mean_bytes);
+        let give_up = std::time::Instant::now()
+            + Duration::from_micros(expires.expires_at_us.saturating_sub(now_unix_us()));
+        let source_wires: Vec<Bytes> = sources.into_iter().map(|(_, wire)| wire).collect();
+        let mut slots: Vec<RepairSlot> = Vec::new();
+        let mut submit = |lane: &RelayLane,
+                          with_sources: bool,
+                          with_repair: bool,
+                          planned_count: usize,
+                          stage: HopStage|
+         -> Result<LaneHandOff> {
+            if planned_count == 0 {
+                return Ok(LaneHandOff::Sent);
+            }
+            let (socket, peer) = lane.class_socket(class);
+            let repair = (with_repair && repair_count > 0).then(|| {
+                let slot = RepairSlot::default();
+                slots.push(Arc::clone(&slot));
+                slot
+            });
+            let job = Job {
+                socket: Arc::clone(socket),
+                wires: if with_sources {
+                    source_wires.clone()
+                } else {
+                    Vec::new()
+                },
+                repair,
+                planned: planned_count,
+                window,
+                give_up,
+                sink: Box::new(SmoothLaneSink {
+                    telemetry: Arc::clone(&self.telemetry),
+                    sent: lane.sent_counter(socket),
+                    sources: if with_sources { source_count } else { 0 },
+                    part,
+                    peer,
+                    stage: Some(stage),
+                    sent_first: Arc::clone(&sent_first),
+                }),
+            };
+            smoother
+                .submit(job)
+                .map(|()| LaneHandOff::Sent)
+                .map_err(|_| anyhow::anyhow!("the smooth sender has stopped"))
+        };
+        let primary_result = submit(
+            &self.primary,
+            true,
+            primary_repair,
+            primary_planned,
+            HopStage::Sent,
+        );
+        let secondary_result = match self.secondary.as_ref() {
+            Some(secondary) => submit(
+                secondary,
+                secondary_sources,
+                true,
+                secondary_planned,
+                HopStage::SentSecondary,
+            ),
+            None => Ok(LaneHandOff::Sent),
+        };
+        if let Some(direct) = self.direct.as_ref() {
+            // Direct lanes (no deploy renders one) keep their at-once send.
+            self.send_direct_wires(direct, class, encoded.source_wires(), journal_hop, true)
+                .await;
+        }
+        // The repair, computed alongside the first slices or now, handed to
+        // the lanes' jobs as soon as it exists (empty when it failed: the
+        // jobs end with their sources).
+        if repair_count > 0 {
+            let repair = match early_repair {
+                Some(task) => match task.await {
+                    Ok((repair, took)) => {
+                        encode_time += took;
+                        repair.map_err(anyhow::Error::new)
+                    }
+                    Err(error) => Err(anyhow::Error::new(error)),
+                },
+                None => {
+                    let started = Instant::now();
+                    let repair = encoded.repair_wires();
+                    encode_time += started.elapsed();
+                    repair.map_err(anyhow::Error::new)
+                }
+            };
+            let repair = repair.unwrap_or_else(|error| {
+                self.telemetry.record_relay_session_encode_error();
+                warn!(error = %format!("{error:#}"), "failed to compute RaptorQ repair symbols of a smoothed part");
+                Vec::new()
+            });
+            if self.direct.as_ref().is_some_and(|direct| direct.repair) && !repair.is_empty() {
+                if let Some(direct) = self.direct.as_ref() {
+                    self.send_direct_wires(direct, class, &repair, journal_hop, false)
+                        .await;
+                }
+            }
+            for slot in &slots {
+                let _ = slot.set(repair.clone());
             }
         }
         self.telemetry
@@ -8750,6 +9087,14 @@ impl IngestTelemetry {
                 expired_symbols: self.relay_expired_symbols.load(Ordering::Relaxed),
                 gso_messages: self.relay_gso_messages.load(Ordering::Relaxed),
                 gso_datagrams: self.relay_gso_datagrams.load(Ordering::Relaxed),
+                smooth: av_contrib::smooth_send::NODE.get().map(|(config, stats)| {
+                    RelaySmoothStatus {
+                        fraction: config.fraction,
+                        min_datagrams: config.min_datagrams,
+                        qdisc_needed: false,
+                        counters: stats.snapshot(),
+                    }
+                }),
                 deadline_hits: self.relay_deadline_hits.load(Ordering::Relaxed),
                 deadline_misses: self.relay_deadline_misses.load(Ordering::Relaxed),
                 last_deadline_unix_us: nonzero_unix_us(
@@ -9133,6 +9478,9 @@ impl ContribStatusConfig {
                 relay_video_gso: args.relay_send_batch && args.relay_video_gso,
                 relay_video_gso_segments: args.relay_video_gso_segments,
                 relay_video_gso_pace_mbps: args.relay_video_gso_pace_mbps,
+                relay_video_smooth_fraction: args.relay_video_smooth_fraction,
+                relay_video_smooth_min_datagrams: args.relay_video_smooth_min_datagrams,
+                relay_video_smooth_tick_us: args.relay_video_smooth_tick_us,
                 relay_class_lanes: args.relay_class_lanes,
                 relay_class_port_offset: args.relay_class_port_offset,
                 relay_audio_inline: args.relay_audio_inline,
@@ -10907,6 +11255,10 @@ struct RelaySessionRuntimeSnapshot {
     /// datagrams the kernel cut them into.
     gso_messages: u64,
     gso_datagrams: u64,
+    /// rm/smooth: the smooth sender's counters (`None`: off), with the
+    /// fraction and the size from which a part is spread.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    smooth: Option<RelaySmoothStatus>,
     deadline_hits: u64,
     deadline_misses: u64,
     last_deadline_unix_us: Option<u64>,
@@ -11164,6 +11516,17 @@ impl IngestSessionSnapshot {
     }
 }
 
+/// rm/smooth: the smooth sender in the runtime snapshot.
+#[derive(Debug, Clone, Serialize)]
+struct RelaySmoothStatus {
+    fraction: f64,
+    min_datagrams: usize,
+    /// The spacing is made in user space: no qdisc is needed.
+    qdisc_needed: bool,
+    #[serde(flatten)]
+    counters: av_contrib::smooth_send::SmoothSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct MeshTargetStatus {
     byte_fec_target: String,
@@ -11205,6 +11568,12 @@ struct MeshTargetStatus {
     relay_video_gso_segments: u16,
     /// `--relay-video-gso-pace-mbps` (0: unpaced).
     relay_video_gso_pace_mbps: u64,
+    /// rm/smooth: `--relay-video-smooth-fraction` (0: off) and
+    /// `--relay-video-smooth-min-datagrams`; the sender's counters are in
+    /// the runtime's `relay_smooth`.
+    relay_video_smooth_fraction: f64,
+    relay_video_smooth_min_datagrams: usize,
+    relay_video_smooth_tick_us: u64,
     /// `--relay-class-lanes` and `--relay-class-port-offset`.
     relay_class_lanes: bool,
     relay_class_port_offset: u16,
@@ -13279,6 +13648,7 @@ fn validate_compiled_ingress_features(args: &Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod contrib_smooth_bench;
 
     #[test]
     fn renditions_that_start_together_number_their_segments_from_one_instant() {
@@ -18036,6 +18406,9 @@ mod tests {
             relay_video_gso: false,
             relay_video_gso_segments: DEFAULT_RELAY_VIDEO_GSO_SEGMENTS,
             relay_video_gso_pace_mbps: DEFAULT_RELAY_VIDEO_GSO_PACE_MBPS,
+            relay_video_smooth_fraction: av_contrib::smooth_send::DEFAULT_FRACTION,
+            relay_video_smooth_min_datagrams: av_contrib::smooth_send::DEFAULT_MIN_DATAGRAMS,
+            relay_video_smooth_tick_us: av_contrib::smooth_send::DEFAULT_TICK_US,
             aep1_shared_recovery: true,
             relay_direct_targets: Vec::new(),
             relay_direct_bind: None,
@@ -18160,6 +18533,9 @@ mod tests {
             relay_video_gso: false,
             relay_video_gso_segments: DEFAULT_RELAY_VIDEO_GSO_SEGMENTS,
             relay_video_gso_pace_mbps: DEFAULT_RELAY_VIDEO_GSO_PACE_MBPS,
+            relay_video_smooth_fraction: av_contrib::smooth_send::DEFAULT_FRACTION,
+            relay_video_smooth_min_datagrams: av_contrib::smooth_send::DEFAULT_MIN_DATAGRAMS,
+            relay_video_smooth_tick_us: av_contrib::smooth_send::DEFAULT_TICK_US,
             aep1_shared_recovery: true,
             relay_direct_targets: Vec::new(),
             relay_direct_bind: None,
@@ -19205,6 +19581,9 @@ mod tests {
             relay_video_gso: false,
             relay_video_gso_segments: DEFAULT_RELAY_VIDEO_GSO_SEGMENTS,
             relay_video_gso_pace_mbps: DEFAULT_RELAY_VIDEO_GSO_PACE_MBPS,
+            relay_video_smooth_fraction: av_contrib::smooth_send::DEFAULT_FRACTION,
+            relay_video_smooth_min_datagrams: av_contrib::smooth_send::DEFAULT_MIN_DATAGRAMS,
+            relay_video_smooth_tick_us: av_contrib::smooth_send::DEFAULT_TICK_US,
             aep1_shared_recovery: true,
             relay_direct_targets: Vec::new(),
             relay_direct_bind: None,
@@ -19469,6 +19848,9 @@ mod tests {
             relay_video_gso: false,
             relay_video_gso_segments: DEFAULT_RELAY_VIDEO_GSO_SEGMENTS,
             relay_video_gso_pace_mbps: DEFAULT_RELAY_VIDEO_GSO_PACE_MBPS,
+            relay_video_smooth_fraction: av_contrib::smooth_send::DEFAULT_FRACTION,
+            relay_video_smooth_min_datagrams: av_contrib::smooth_send::DEFAULT_MIN_DATAGRAMS,
+            relay_video_smooth_tick_us: av_contrib::smooth_send::DEFAULT_TICK_US,
             aep1_shared_recovery: true,
             relay_direct_targets: Vec::new(),
             relay_direct_bind: None,
@@ -19633,6 +20015,9 @@ mod tests {
             relay_video_gso: false,
             relay_video_gso_segments: DEFAULT_RELAY_VIDEO_GSO_SEGMENTS,
             relay_video_gso_pace_mbps: DEFAULT_RELAY_VIDEO_GSO_PACE_MBPS,
+            relay_video_smooth_fraction: av_contrib::smooth_send::DEFAULT_FRACTION,
+            relay_video_smooth_min_datagrams: av_contrib::smooth_send::DEFAULT_MIN_DATAGRAMS,
+            relay_video_smooth_tick_us: av_contrib::smooth_send::DEFAULT_TICK_US,
             aep1_shared_recovery: true,
             relay_direct_targets: Vec::new(),
             relay_direct_bind: None,

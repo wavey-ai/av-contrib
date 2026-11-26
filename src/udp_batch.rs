@@ -687,6 +687,86 @@ where
     Ok(outcome)
 }
 
+/// What [`try_send_gso_or_plain`] did.
+#[derive(Debug, Default)]
+pub struct TryGsoSent {
+    /// Datagrams handed to the kernel, from the first.
+    pub sent: usize,
+    /// GSO messages among them (0 when they left one each).
+    pub gso_messages: usize,
+    /// The refusal that turned GSO off in this call (the caller's to log).
+    pub turned_off: Option<io::Error>,
+    /// What stopped the call before every datagram was taken: `WouldBlock`
+    /// when the socket's buffer was full (the rest is the caller's to send
+    /// later), any other kind when the kernel refused datagram `sent`.
+    pub error: Option<io::Error>,
+}
+
+impl TryGsoSent {
+    pub fn would_block(&self) -> bool {
+        self.error
+            .as_ref()
+            .is_some_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+    }
+}
+
+/// Hand as much of `messages` to the kernel as it takes now, in order,
+/// never waiting: as UDP GSO messages of `limits` while `gso` is set (a
+/// host that refuses GSO clears it for good, and the rest goes one datagram
+/// each), else with [`try_send_all`]. For a thread of its own that sends a
+/// slice at a time (the smooth sender), on a non-blocking socket.
+pub fn try_send_gso_or_plain(
+    socket: &UdpSocket,
+    messages: &[Outbound<'_>],
+    limits: GsoLimits,
+    gso: &std::sync::atomic::AtomicBool,
+) -> TryGsoSent {
+    use std::sync::atomic::Ordering;
+    let mut outcome = TryGsoSent::default();
+    if messages.is_empty() {
+        return outcome;
+    }
+    if gso.load(Ordering::Relaxed) {
+        let runs = gso_runs(messages, limits);
+        let mut next_run = 0;
+        while next_run < runs.len() {
+            match sendmmsg_gso(socket, messages, &runs[next_run..]) {
+                Ok(0) => {
+                    outcome.error = Some(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "sendmmsg took no GSO message",
+                    ));
+                    return outcome;
+                }
+                Ok(taken) => {
+                    for run in &runs[next_run..next_run + taken] {
+                        outcome.sent += run.1;
+                    }
+                    outcome.gso_messages += taken;
+                    next_run += taken;
+                }
+                Err(error) if gso_unsupported(&error) => {
+                    if gso.swap(false, Ordering::Relaxed) {
+                        outcome.turned_off = Some(error);
+                    }
+                    break;
+                }
+                Err(error) => {
+                    outcome.error = Some(error);
+                    return outcome;
+                }
+            }
+        }
+        if next_run == runs.len() {
+            return outcome;
+        }
+    }
+    let plain = try_send_all(socket, &messages[outcome.sent..]);
+    outcome.sent += plain.sent;
+    outcome.error = plain.error;
+    outcome
+}
+
 /// Wait for room in `socket`'s buffer until `give_up`.
 fn wait_writable_until(socket: &UdpSocket, give_up: std::time::Instant) -> io::Result<()> {
     let now = std::time::Instant::now();
