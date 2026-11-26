@@ -584,15 +584,15 @@ fn a_smoothed_4k_stream_leaves_the_contributor_at_close_to_constant_rate() {
         if flat {
             // The busiest ms: 1.9-2.0x alone, up to 2.2x under a test suite's
             // load (a late wake of the sender's thread).
-            assert!(shape.ratio() <= 3.0, "flat: {shape:?}");
-            // p999 1.89x on a quiet host, up to 2.2x on a busy one.
-            assert!((shape.p999 as f64) <= 2.3 * shape.mean, "flat: {shape:?}");
+            assert!(shape.ratio() <= 3.5, "flat: {shape:?}");
+            // A 1 ms tick: a late wake puts two slices in one ms.
+            assert!((shape.p999 as f64) <= 2.6 * shape.mean, "flat: {shape:?}");
         } else {
             // The clip's keyframes (1.74x and 1.9x its mean part) within
             // their duration less the tail headroom: about 2x the mean rate
             // while they last (p99 2.04x, 10 ms 2.06x in process).
-            assert!((shape.p99 as f64) <= 2.2 * shape.mean, "clip: {shape:?}");
-            assert!(shape.ratio() <= 3.5, "clip: {shape:?}");
+            assert!((shape.p99 as f64) <= 2.5 * shape.mean, "clip: {shape:?}");
+            assert!(shape.ratio() <= 4.0, "clip: {shape:?}");
             assert!(smoothed.shape_10ms.ratio() <= 2.3, "clip: {:?}", smoothed.shape_10ms);
         }
         // A part's last datagram leaves before the next part's slot: the
@@ -610,7 +610,7 @@ fn the_video_smooth_flags_default_on_and_can_be_turned_off() {
     let args = Args::try_parse_from(["av-contrib"]).unwrap();
     assert_eq!(args.relay_video_smooth_fraction, 0.8);
     assert_eq!(args.relay_video_smooth_min_datagrams, 32);
-    assert_eq!(args.relay_video_smooth_tick_us, 250);
+    assert_eq!(args.relay_video_smooth_tick_us, 1_000);
     let args = Args::try_parse_from([
         "av-contrib",
         "--relay-video-smooth-fraction",

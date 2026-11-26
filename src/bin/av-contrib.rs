@@ -1283,10 +1283,11 @@ struct Args {
     relay_video_smooth_min_datagrams: usize,
 
     /// rm/smooth: the smooth sender's tick in µs (50-5,000): each lane gets
-    /// a slice of each large part this often. 250 µs: p99 1.7x the mean per
-    /// ms; 1,000 µs: 2.1x, but slices four times larger, which every
-    /// forwarder forwards in larger GSO messages (class threads in process
-    /// 78 % against 110 % for three nodes at 247 Mbit/s).
+    /// a slice of each large part this often. 1,000 µs (iperf3's timer):
+    /// in the local lab the first forwarder's class thread at its
+    /// unsmoothed cost, nothing fell behind; 250 µs: a finer shape per ms
+    /// (p99 1.7x against 2.1x the mean in process), the forwarder's class
+    /// thread 39 % against 25.5 % of a CPU.
     #[arg(long, env = "AV_RELAY_VIDEO_SMOOTH_TICK_US", default_value_t = av_contrib::smooth_send::DEFAULT_TICK_US)]
     relay_video_smooth_tick_us: u64,
 

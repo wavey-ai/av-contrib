@@ -8,7 +8,7 @@
 //! with a 1 ms pacing timer) never stalled (egress-iso, egr11260339).
 //!
 //! The smooth sender is such a timer for the contributor's video lanes:
-//! one thread, woken every 250 µs while it has work, that hands each
+//! one thread, woken every millisecond while it has work, that hands each
 //! lane the slice of each large part that is due by then. A part's
 //! datagrams (its sources, then its repair as soon as it is computed) are
 //! spread evenly over `fraction` of the part's own duration, so that the
@@ -38,11 +38,15 @@ pub const DEFAULT_FRACTION: f64 = 0.8;
 /// Default of `--relay-video-smooth-min-datagrams`: a part of more
 /// datagrams than this (sources and repair) is spread.
 pub const DEFAULT_MIN_DATAGRAMS: usize = 32;
-/// The sender's tick: a slice is due every 250 µs. With a 1 ms tick a wake
-/// a few hundred µs late put two slices in one millisecond (p99 2.2x the
-/// mean in process); at 250 µs it moves a quarter of one (1.5x), for
-/// about 3 points more of a CPU at 247 Mbit/s.
-pub const DEFAULT_TICK_US: u64 = 250;
+/// The sender's tick: a slice is due every millisecond, as iperf3's pacing
+/// timer that ran clean on Linode. 250 µs gave a finer shape in process
+/// (bytes per 1 ms p99 1.7x the mean against 2.1x) but slices of 8
+/// datagrams, which every forwarder forwards as it gets them: in the local
+/// lab (int8-smooth3, 26 Nov) the first forwarder's video class thread ran
+/// 39.0 % of a CPU at 250 µs, 25.5 % (its unsmoothed cost) at 1,000 µs; the
+/// smooth thread 14 % against 9 %; 458k against 398k send calls; 17 parts
+/// fell behind a pass against 0; spread and overlap no worse.
+pub const DEFAULT_TICK_US: u64 = 1_000;
 static TICK_NS: AtomicU64 = AtomicU64::new(DEFAULT_TICK_US * 1_000);
 
 /// The tick (`--relay-video-smooth-tick-us`): set once at start. A longer
@@ -632,8 +636,14 @@ mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    /// The unit tests' numbers are worked out for a 250 µs tick.
+    fn tick_250() {
+        set_tick_us(250);
+    }
+
     #[test]
     fn a_job_is_due_evenly_over_its_window_with_the_first_slice_at_once() {
+        tick_250();
         let window = Duration::from_millis(40);
         assert_eq!(tick(), Duration::from_micros(250));
         assert_eq!(due(1_000, Duration::ZERO, window), 7);
@@ -648,6 +658,7 @@ mod tests {
 
     #[test]
     fn the_config_spreads_large_parts_only() {
+        tick_250();
         assert!(SmoothConfig::new(0.0, 32).is_none());
         let config = SmoothConfig::new(0.8, 32).unwrap();
         assert!(!config.applies(32));
@@ -696,6 +707,7 @@ mod tests {
     /// every datagram reaches the receiver once, in order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_large_part_leaves_in_millisecond_slices_with_its_repair_last() {
+        tick_250();
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let _ = socket2::SockRef::from(&receiver).set_recv_buffer_size(8 << 20);
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -754,6 +766,7 @@ mod tests {
     /// A part whose deadline passes is dropped and counted, never sent late.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn what_is_unsent_at_the_deadline_is_dropped_and_counted() {
+        tick_250();
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.connect(receiver.local_addr().unwrap()).await.unwrap();
@@ -790,6 +803,7 @@ mod tests {
     /// arrives once. Idle, the thread costs nothing (it waits on its queue).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stopped_sender_slides_then_falls_behind_and_costs_nothing_idle() {
+        tick_250();
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let _ = socket2::SockRef::from(&receiver).set_recv_buffer_size(8 << 20);
         receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
