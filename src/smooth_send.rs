@@ -62,6 +62,13 @@ pub const MAX_WINDOW: Duration = Duration::from_millis(500);
 /// The longest a part's start waits for the end of the previous part on
 /// its lane.
 pub const MAX_HOLD: Duration = Duration::from_millis(5);
+/// A part's schedule slides at most this much in all for the thread's late
+/// wakes; past it the part has fallen behind and what is due leaves at once
+/// (no catch-up cap), so a starved host delays a part by at most this.
+pub const MAX_SLIDE: Duration = Duration::from_millis(5);
+/// Parts running at once at most (both lanes, a few streams): past it the
+/// oldest falls behind, so the backlog is bounded whatever the host does.
+pub const MAX_ACTIVE: usize = 8;
 
 /// Which parts are spread, and over how long.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -153,8 +160,14 @@ pub struct SmoothStats {
     pub max_late_us: AtomicU64,
     /// Time the running parts' schedules slid for the thread's late wakes.
     pub slid_us: AtomicU64,
+    /// Parts that fell behind (slid MAX_SLIDE, or past MAX_ACTIVE): what
+    /// was due left at once. Non-zero means the host starved the sender
+    /// and its shape is not the schedule's.
+    pub fell_behind: AtomicU64,
     /// Jobs running now.
     pub active: AtomicU64,
+    /// The sender thread's id (for its CPU in /proc).
+    pub tid: AtomicU64,
     /// First to last datagram of the latest finished job, and the most (µs).
     pub last_spread_us: AtomicU64,
     pub max_spread_us: AtomicU64,
@@ -175,6 +188,7 @@ impl SmoothStats {
             late_ticks: load(&self.late_ticks),
             max_late_us: load(&self.max_late_us),
             slid_us: load(&self.slid_us),
+            fell_behind: load(&self.fell_behind),
             active: load(&self.active),
             last_spread_us: load(&self.last_spread_us),
             max_spread_us: load(&self.max_spread_us),
@@ -197,6 +211,7 @@ pub struct SmoothSnapshot {
     pub late_ticks: u64,
     pub max_late_us: u64,
     pub slid_us: u64,
+    pub fell_behind: u64,
     pub active: u64,
     pub last_spread_us: u64,
     pub max_spread_us: u64,
@@ -260,6 +275,10 @@ impl std::fmt::Debug for Job {
 struct Active {
     job: Job,
     start: Instant,
+    /// How far its schedule slid for late wakes, and whether it fell behind
+    /// (what is due leaves at once).
+    slid: Duration,
+    behind: bool,
     next: usize,
     first_sent: Option<Instant>,
     last_sent: Instant,
@@ -349,8 +368,13 @@ fn precise_sleeps() {
     }
 }
 
+#[cfg(test)]
+static TEST_STALL_US: AtomicU64 = AtomicU64::new(0);
+
 fn run(rx: mpsc::Receiver<Job>, gso: &AtomicBool, limits: GsoLimits, stats: &SmoothStats) {
     precise_sleeps();
+    // SAFETY: gettid has no preconditions.
+    stats.tid.store(unsafe { libc::gettid() } as u64, Ordering::Relaxed);
     #[allow(non_snake_case)]
     let TICK = tick();
     let mut active: Vec<Active> = Vec::new();
@@ -374,6 +398,8 @@ fn run(rx: mpsc::Receiver<Job>, gso: &AtomicBool, limits: GsoLimits, stats: &Smo
         active.push(Active {
             job,
             start,
+            slid: Duration::ZERO,
+            behind: false,
             next: 0,
             first_sent: None,
             last_sent: now,
@@ -390,6 +416,14 @@ fn run(rx: mpsc::Receiver<Job>, gso: &AtomicBool, limits: GsoLimits, stats: &Smo
         while let Ok(job) = rx.try_recv() {
             take(job, &mut active);
         }
+        #[cfg(test)]
+        {
+            // A host that stops the thread (tests).
+            let stall = TEST_STALL_US.swap(0, Ordering::Relaxed);
+            if stall > 0 {
+                std::thread::sleep(Duration::from_micros(stall));
+            }
+        }
         let now = Instant::now();
         let late = now.saturating_duration_since(next_tick);
         if late > Duration::from_millis(2) {
@@ -403,13 +437,31 @@ fn run(rx: mpsc::Receiver<Job>, gso: &AtomicBool, limits: GsoLimits, stats: &Smo
             // that much later (`slid_us`).
             let slide = late - TICK;
             for job in &mut active {
-                if job.start <= next_tick {
+                if job.start > next_tick || job.behind {
+                    continue;
+                }
+                if job.slid + slide <= MAX_SLIDE {
                     job.start += slide;
+                    job.slid += slide;
+                    stats
+                        .slid_us
+                        .fetch_add(slide.as_micros() as u64, Ordering::Relaxed);
+                } else {
+                    fall_behind(job, stats);
                 }
             }
-            stats
-                .slid_us
-                .fetch_add(slide.as_micros() as u64, Ordering::Relaxed);
+        }
+        // A bounded backlog: past MAX_ACTIVE the oldest running parts fall
+        // behind and leave what is due at once.
+        let mut running = active.iter().filter(|job| !job.behind).count();
+        for job in &mut active {
+            if running <= MAX_ACTIVE {
+                break;
+            }
+            if !job.behind {
+                fall_behind(job, stats);
+                running -= 1;
+            }
         }
         for job in &mut active {
             step(job, now, gso, limits, stats);
@@ -453,6 +505,11 @@ pub fn due(planned: usize, elapsed: Duration, window: Duration) -> usize {
     usize::try_from(due).unwrap_or(planned).min(planned)
 }
 
+fn fall_behind(job: &mut Active, stats: &SmoothStats) {
+    job.behind = true;
+    stats.fell_behind.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Datagrams of one tick's slice of a job of `planned` over `window`.
 fn due_slice(planned: usize, window: Duration) -> usize {
     #[allow(non_snake_case)]
@@ -481,7 +538,8 @@ fn step(job: &mut Active, now: Instant, gso: &AtomicBool, limits: GsoLimits, sta
     // after its slots came due, a full socket) catches up at twice the
     // part's rate, not in one burst.
     let slice = due_slice(job.job.planned.max(job.job.wires.len()), job.job.window);
-    let end = due.min(job.job.wires.len()).min(job.next + 2 * slice);
+    let cap = if job.behind { usize::MAX } else { job.next + 2 * slice };
+    let end = due.min(job.job.wires.len()).min(cap);
     if end <= job.next {
         return;
     }
@@ -703,5 +761,75 @@ mod tests {
         assert!((15..=30).contains(&sent), "{sent} sent before the deadline");
         assert_eq!(record.end.as_deref(), Some(format!("Expired {{ left: {} }}", 100 - sent).as_str()));
         assert_eq!(smoother.stats().snapshot().expired, (100 - sent) as u64);
+    }
+
+    /// A sender the host stops: a 3 ms stop slides the part (it ends about
+    /// 3 ms later, no burst, nothing fell behind); a 12 ms stop is past
+    /// MAX_SLIDE, so the part falls behind, what is due leaves at once and
+    /// it still ends within its window plus a few ms; every datagram
+    /// arrives once. Idle, the thread costs nothing (it waits on its queue).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_sender_slides_then_falls_behind_and_costs_nothing_idle() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = socket2::SockRef::from(&receiver).set_recv_buffer_size(8 << 20);
+        receiver.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        socket.connect(receiver.local_addr().unwrap()).await.unwrap();
+        let smoother = Smoother::start(
+            SmoothConfig::new(0.8, 32).unwrap(),
+            Arc::new(AtomicBool::new(true)),
+            GsoLimits::new(16, None),
+        )
+        .unwrap();
+        let mut ends = Vec::new();
+        for (stall_us, behind) in [(3_000_u64, 0_u64), (12_000, 1)] {
+            let record = Arc::new(Mutex::new(Record::default()));
+            let started = Instant::now();
+            smoother
+                .submit(Job {
+                    socket: Arc::clone(&socket),
+                    wires: (0..600_u32).map(|index| Bytes::from(index.to_be_bytes().to_vec())).collect(),
+                    repair: None,
+                    planned: 600,
+                    window: Duration::from_millis(30),
+                    give_up: Instant::now() + Duration::from_secs(5),
+                    sink: Box::new(Sink(Arc::clone(&record))),
+                })
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            TEST_STALL_US.store(stall_us, Ordering::Relaxed);
+            let mut buf = [0_u8; 64];
+            for expected in 0..600_u32 {
+                receiver.recv(&mut buf).unwrap();
+                assert_eq!(u32::from_be_bytes(buf[..4].try_into().unwrap()), expected);
+            }
+            let end = record.lock().unwrap().sent.last().unwrap().0 - started;
+            ends.push(end);
+            let largest = record.lock().unwrap().sent.iter().map(|sent| sent.2).max().unwrap();
+            let snapshot = smoother.stats().snapshot();
+            assert_eq!(snapshot.fell_behind, behind, "{snapshot:?}");
+            if behind == 0 {
+                assert!(largest <= 2 * 5 + 1, "a slid part sent {largest} at once");
+                assert!(end >= Duration::from_millis(31), "slid: ended at {end:?}");
+            } else {
+                assert!(largest > 2 * 5 + 1, "a part behind sends what is due at once");
+            }
+            assert!(end < Duration::from_millis(30 + 12), "ended at {end:?}");
+        }
+        // Idle: no wake, no CPU.
+        let tid = smoother.stats().tid.load(Ordering::Relaxed);
+        let cpu = || {
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat"))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = cpu();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(cpu() - before < 200_000, "idle sender used {} ns", cpu() - before);
     }
 }

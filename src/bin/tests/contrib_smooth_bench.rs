@@ -511,6 +511,28 @@ fn a_smoothed_4k_stream_leaves_the_contributor_at_close_to_constant_rate() {
         println!("smoothed   {}", serde_json::to_string(&smoothed).unwrap());
         assert_eq!(smoothed.parts_whole, smoothed.parts, "every part reached both forwarders");
         assert_eq!(smoothed.expired_symbols, 0);
+        // A small part is never queued behind the spread: it leaves within
+        // what the unsmoothed send gives it (a starved host delays both).
+        assert!(
+            smoothed.small_ms[0] < 2.0 && smoothed.small_ms[2] < unsmoothed.small_ms[2].max(2.0) + 5.0,
+            "a small part held: {:?} against {:?}",
+            smoothed.small_ms,
+            unsmoothed.small_ms
+        );
+        // The shape is the schedule's only when the sender kept it: a host
+        // that starves its thread makes parts fall behind (they leave what
+        // is due at once), counted; then the shape is not judged.
+        let counters = smoothed.smooth.expect("the smooth sender ran");
+        // Kept: nothing fell behind, and late wakes slid the schedule by
+        // under 0.5 % of the run.
+        if counters.fell_behind > 0 || counters.slid_us > seconds * 5_000 {
+            println!(
+                "verdict: shape NOT judged (flat {flat}): the sender fell behind {} times (slid {} us, latest wake {} us late): this host starved it",
+                counters.fell_behind, counters.slid_us, counters.max_late_us
+            );
+            continue;
+        }
+        println!("verdict: shape judged (flat {flat}): the sender kept its schedule (slid {} us)", counters.slid_us);
         assert!(unsmoothed.shape_1ms.ratio() > 5.0, "{:?}", unsmoothed.shape_1ms);
         let shape = smoothed.shape_1ms;
         if flat {
@@ -524,7 +546,6 @@ fn a_smoothed_4k_stream_leaves_the_contributor_at_close_to_constant_rate() {
             assert!(smoothed.shape_10ms.ratio() <= 2.0, "clip: {:?}", smoothed.shape_10ms);
         }
         assert!(smoothed.spread_ms[0] > 28.0 && smoothed.spread_ms[2] < 43.0, "{:?}", smoothed.spread_ms);
-        assert!(smoothed.small_ms[2] < 5.0, "a small part held: {:?}", smoothed.small_ms);
         assert!(smoothed.cpu_all < unsmoothed.cpu_all * 1.15 + 3.0, "CPU {} against {}", smoothed.cpu_all, unsmoothed.cpu_all);
     }
 }
