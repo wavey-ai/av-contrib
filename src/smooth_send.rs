@@ -100,20 +100,39 @@ impl SmoothConfig {
 
     /// The window of a part of `bytes` in a stream whose parts have been
     /// `mean_bytes` lately: [`Self::window`], stretched for a part larger
-    /// than the mean in proportion to its size, up to its whole duration.
-    /// A keyframe of twice the mean then leaves at about twice the stream's
-    /// rate, not at 2.5 times (0.8 of its duration), and never later than
-    /// its own duration after its first datagram.
+    /// than the mean in proportion to its size (a keyframe of twice the
+    /// mean leaves at about twice the stream's rate, not 2.5 times), but
+    /// never past its duration less the tail headroom (MAX_SLIDE and a
+    /// tick, [`tail_headroom`]): a part's last datagram leaves before the
+    /// next part's slot even when the thread's late wakes slid it the most
+    /// they may, so one lane sends one part at a time.
     pub fn window_for(&self, duration: Duration, bytes: usize, mean_bytes: f64) -> Duration {
         let stretch = if mean_bytes > 0.0 {
             (bytes as f64 / mean_bytes).max(1.0)
         } else {
             1.0
         };
-        duration
-            .mul_f64((self.fraction * stretch).min(1.0).max(self.fraction))
-            .min(MAX_WINDOW)
+        let base = duration.mul_f64(self.fraction);
+        let ceiling = duration.saturating_sub(tail_headroom()).max(base);
+        base.mul_f64(stretch).min(ceiling).min(MAX_WINDOW)
     }
+}
+
+static TAIL_HEADROOM_US: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// What a stretched part's window leaves free before the end of its
+/// duration: MAX_SLIDE and a tick (5.25 ms), unless set (tests and the
+/// bench set 0 for the first rule, stretched up to the whole duration).
+pub fn tail_headroom() -> Duration {
+    match TAIL_HEADROOM_US.load(Ordering::Relaxed) {
+        u64::MAX => MAX_SLIDE + tick(),
+        us => Duration::from_micros(us),
+    }
+}
+
+/// Set [`tail_headroom`] (µs; `u64::MAX`: the default).
+pub fn set_tail_headroom_us(us: u64) {
+    TAIL_HEADROOM_US.store(us, Ordering::Relaxed);
 }
 
 /// The mean part size of each stream lately (an exponential mean over
@@ -638,11 +657,12 @@ mod tests {
             Duration::from_micros(41_667).mul_f64(0.8)
         );
         assert_eq!(config.window(Duration::from_secs(5)), MAX_WINDOW);
-        // A part twice the stream's mean is spread over its whole duration,
-        // one of 1.1 times over 0.88 of it; a smaller one over 0.8.
+        // A part larger than the stream's mean is stretched in proportion;
+        // a smaller one is spread over 0.8 of its duration.
         let part = Duration::from_millis(40);
-        assert_eq!(config.window_for(part, 2_000, 1_000.0), part);
-        assert_eq!(config.window_for(part, 1_100, 1_000.0), part.mul_f64(0.8 * 1.1));
+        // ...up to its duration less MAX_SLIDE and a tick (40 - 5.25 ms).
+        assert_eq!(config.window_for(part, 2_000, 1_000.0), Duration::from_micros(34_750));
+        assert_eq!(config.window_for(part, 1_050, 1_000.0), part.mul_f64(0.8).mul_f64(1.05));
         assert_eq!(config.window_for(part, 500, 1_000.0), part.mul_f64(0.8));
         let sizes = PartSizes::default();
         assert_eq!(sizes.observe(1, 1_600), 1_600.0);

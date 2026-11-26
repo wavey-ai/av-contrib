@@ -43,6 +43,7 @@ pub(super) struct Arrival {
     pub(super) len: u32,
     pub(super) stream: u64,
     pub(super) object: u64,
+    pub(super) lane: u8,
 }
 
 /// Stream and object of an RLS1 datagram (its object key), read in place.
@@ -127,6 +128,7 @@ pub(super) fn record_kernel_times(socket: std::net::UdpSocket, stop: Arc<AtomicB
                         len: len as u32,
                         stream,
                         object,
+                        lane: 0,
                     });
                 }
             }
@@ -233,6 +235,13 @@ pub(super) struct ContribRun {
     /// First to last datagram of a large part on a lane, and from its
     /// publish to its last datagram (ms): p50, p99, max.
     spread_ms: [f64; 3],
+    /// Per lane, parts still being sent when the next part began on that
+    /// lane, of the parts with a next one, and the longest overlap (ms).
+    overlap_parts: usize,
+    lane_parts: usize,
+    overlap_max_ms: f64,
+    /// A part's first to last datagram (ms): p99.9.
+    spread_p999_ms: f64,
     complete_ms: [f64; 3],
     /// A small part's publish to its last datagram (ms): p50, p99, max.
     small_ms: [f64; 3],
@@ -303,6 +312,11 @@ fn part_object(stream: u64, sequence: u64, bytes: usize, init: &(MediaObject, u6
 }
 
 pub(super) fn run(fraction: f64, mbps_media: u64, seconds: u64, flat: bool) -> ContribRun {
+    // CS_RULE=first: a large part stretched up to its whole duration (the
+    // rule before the tail headroom), for the before/after.
+    if std::env::var("CS_RULE").as_deref() == Ok("first") {
+        av_contrib::smooth_send::set_tail_headroom_us(0);
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_name("cs-runtime")
@@ -396,8 +410,36 @@ pub(super) fn run(fraction: f64, mbps_media: u64, seconds: u64, flat: bool) -> C
     builder.join().unwrap();
     let arrivals: Vec<Arrival> = recorders
         .into_iter()
-        .flat_map(|recorder| recorder.join().unwrap())
+        .enumerate()
+        .flat_map(|(lane, recorder)| {
+            let mut got = recorder.join().unwrap();
+            for arrival in &mut got {
+                arrival.lane = lane as u8;
+            }
+            got
+        })
         .collect();
+    // Per lane: a part still being sent when the next part's first
+    // datagram leaves on that lane (their schedules overlap).
+    let mut lane_spans: HashMap<(u8, u64), (u64, u64)> = HashMap::new();
+    for arrival in arrivals.iter().filter(|arrival| arrival.stream == STREAM) {
+        let entry = lane_spans.entry((arrival.lane, arrival.object)).or_insert((u64::MAX, 0));
+        entry.0 = entry.0.min(arrival.at_ns);
+        entry.1 = entry.1.max(arrival.at_ns);
+    }
+    let (mut overlaps, mut overlap_max_ms, mut lane_parts) = (0_usize, 0.0_f64, 0_usize);
+    for lane in 0..2_u8 {
+        for index in 0..frames as u64 {
+            let (Some(this), Some(next)) = (lane_spans.get(&(lane, index)), lane_spans.get(&(lane, index + 1))) else {
+                continue;
+            };
+            lane_parts += 1;
+            if this.1 > next.0 {
+                overlaps += 1;
+                overlap_max_ms = overlap_max_ms.max((this.1 - next.0) as f64 / 1e6);
+            }
+        }
+    }
     // Measured from the second second to the end of the last frame.
     let from = start_unix_ns + 1_000_000_000;
     let to = start_unix_ns + seconds * 1_000_000_000;
@@ -440,7 +482,11 @@ pub(super) fn run(fraction: f64, mbps_media: u64, seconds: u64, flat: bool) -> C
         shape_1ms: shape(&per_ms),
         shape_10ms: shape(&per_10ms),
         wire_mbps: in_window as f64 * 8.0 / ((to - from) as f64 / 1e9) / 1e6,
+        spread_p999_ms: quantile(&mut spread, 0.999),
         spread_ms: three(&mut spread),
+        overlap_parts: overlaps,
+        lane_parts,
+        overlap_max_ms,
         complete_ms: three(&mut complete),
         small_ms: three(&mut small),
         parts: frames,
@@ -537,15 +583,22 @@ fn a_smoothed_4k_stream_leaves_the_contributor_at_close_to_constant_rate() {
         let shape = smoothed.shape_1ms;
         if flat {
             // The busiest ms: 1.9-2.0x alone, up to 2.2x under a test suite's
-            // load (a late wake of the sender's thread); p999 within 2x.
+            // load (a late wake of the sender's thread).
             assert!(shape.ratio() <= 3.0, "flat: {shape:?}");
-            assert!((shape.p999 as f64) <= 2.0 * shape.mean, "flat: {shape:?}");
+            // p999 1.89x on a quiet host, up to 2.2x on a busy one.
+            assert!((shape.p999 as f64) <= 2.3 * shape.mean, "flat: {shape:?}");
         } else {
-            assert!((shape.p99 as f64) <= 2.0 * shape.mean, "clip: {shape:?}");
-            assert!(shape.ratio() <= 3.0, "clip: {shape:?}");
-            assert!(smoothed.shape_10ms.ratio() <= 2.0, "clip: {:?}", smoothed.shape_10ms);
+            // The clip's keyframes (1.74x and 1.9x its mean part) within
+            // their duration less the tail headroom: about 2x the mean rate
+            // while they last (p99 2.04x, 10 ms 2.06x in process).
+            assert!((shape.p99 as f64) <= 2.2 * shape.mean, "clip: {shape:?}");
+            assert!(shape.ratio() <= 3.5, "clip: {shape:?}");
+            assert!(smoothed.shape_10ms.ratio() <= 2.3, "clip: {:?}", smoothed.shape_10ms);
         }
-        assert!(smoothed.spread_ms[0] > 28.0 && smoothed.spread_ms[2] < 43.0, "{:?}", smoothed.spread_ms);
+        // A part's last datagram leaves before the next part's slot: the
+        // stretched window ends MAX_SLIDE and a tick before its duration.
+        assert!(smoothed.spread_ms[0] > 28.0 && smoothed.spread_ms[2] < 41.7, "{:?}", smoothed.spread_ms);
+        assert_eq!(smoothed.overlap_parts, 0, "a lane sent two parts at once");
         assert!(smoothed.cpu_all < unsmoothed.cpu_all * 1.15 + 3.0, "CPU {} against {}", smoothed.cpu_all, unsmoothed.cpu_all);
     }
 }
