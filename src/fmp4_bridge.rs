@@ -308,9 +308,15 @@ impl TsFmp4Bridge {
                 "MPEG-TS chunk buffered without complete access unit"
             );
         }
-        let access_units = std::mem::take(&mut self.drained_access_units);
-        for access_unit in access_units {
-            self.dispatch_access_unit(access_unit, false).await;
+        for access_unit in self.drained_access_units.drain(..) {
+            Self::dispatch_access_unit_parts(
+                self.access_unit_sink.as_deref(),
+                self.publish_source,
+                &mut self.segmenter,
+                access_unit,
+                false,
+            )
+            .await;
         }
     }
 
@@ -318,9 +324,15 @@ impl TsFmp4Bridge {
         self.demux.flush(&mut self.context);
         self.context
             .drain_access_units_into(&mut self.drained_access_units);
-        let access_units = std::mem::take(&mut self.drained_access_units);
-        for access_unit in access_units {
-            self.dispatch_access_unit(access_unit, true).await;
+        for access_unit in self.drained_access_units.drain(..) {
+            Self::dispatch_access_unit_parts(
+                self.access_unit_sink.as_deref(),
+                self.publish_source,
+                &mut self.segmenter,
+                access_unit,
+                true,
+            )
+            .await;
         }
         if self.publish_source {
             self.segmenter.finish().await;
@@ -332,8 +344,26 @@ impl TsFmp4Bridge {
         }
     }
 
+    #[cfg(test)]
     async fn dispatch_access_unit(&mut self, access_unit: AccessUnit, final_unit: bool) {
-        if let Some(sink) = &self.access_unit_sink {
+        Self::dispatch_access_unit_parts(
+            self.access_unit_sink.as_deref(),
+            self.publish_source,
+            &mut self.segmenter,
+            access_unit,
+            final_unit,
+        )
+        .await;
+    }
+
+    async fn dispatch_access_unit_parts(
+        access_unit_sink: Option<&dyn AccessUnitSink>,
+        publish_source: bool,
+        segmenter: &mut Fmp4Segmenter,
+        access_unit: AccessUnit,
+        final_unit: bool,
+    ) {
+        if let Some(sink) = access_unit_sink {
             let result = sink.push_access_unit(access_unit.clone()).await;
             if let Err(error) = result {
                 if final_unit {
@@ -346,8 +376,8 @@ impl TsFmp4Bridge {
                 }
             }
         }
-        if self.publish_source {
-            self.segmenter.push_access_unit(access_unit).await;
+        if publish_source {
+            segmenter.push_access_unit(access_unit).await;
         }
     }
 
@@ -1182,8 +1212,8 @@ impl Fmp4Segmenter {
         access_unit: &AccessUnit,
     ) -> Option<(Config, H264ConfigSignature)> {
         let mut found_config_nalu = false;
-        let mut candidate_sps = self.sps.clone();
-        let mut candidate_pps = self.pps.clone();
+        let mut candidate_sps: Option<&[u8]> = None;
+        let mut candidate_pps: Option<&[u8]> = None;
         let mut data = access_unit.data.as_ref();
         loop {
             let nalu = match next_h264_length_prefixed_nalu(&mut data) {
@@ -1206,11 +1236,11 @@ impl Fmp4Segmenter {
 
             match nalu[0] & NAL_UNIT_TYPE_MASK {
                 NAL_UNIT_TYPE_SEQUENCE_PARAMETER_SET => {
-                    candidate_sps = Some(Bytes::copy_from_slice(nalu));
+                    candidate_sps = Some(nalu);
                     found_config_nalu = true;
                 }
                 NAL_UNIT_TYPE_PICTURE_PARAMETER_SET => {
-                    candidate_pps = Some(Bytes::copy_from_slice(nalu));
+                    candidate_pps = Some(nalu);
                     found_config_nalu = true;
                 }
                 _ => {}
@@ -1221,16 +1251,25 @@ impl Fmp4Segmenter {
             return None;
         }
 
-        let (Some(sps), Some(pps)) = (&candidate_sps, &candidate_pps) else {
+        let sps_bytes = candidate_sps.or(self.sps.as_deref())?;
+        let pps_bytes = candidate_pps.or(self.pps.as_deref())?;
+
+        // Fast path: if raw SPS and PPS bytes match the already-installed
+        // config, skip copying and full H.264 SPS bitstream re-decoding.
+        if self.config.avcc.is_some()
+            && self.sps.as_deref() == Some(sps_bytes)
+            && self.pps.as_deref() == Some(pps_bytes)
+        {
             return None;
-        };
-        let (decoded_sps, width, height) = match decode_h264_sps(sps) {
+        }
+
+        let (decoded_sps, width, height) = match decode_h264_sps(sps_bytes) {
             Ok(decoded) => decoded,
             Err(error) => {
                 warn!(
                     output_stream_id = self.output_stream_id,
                     output_stream_idx = self.output_stream_idx,
-                    sps_bytes = sps.len(),
+                    sps_bytes = sps_bytes.len(),
                     error = ?error,
                     "rejecting invalid H.264 SPS"
                 );
@@ -1242,7 +1281,17 @@ impl Fmp4Segmenter {
         // constraint_set0_flag alone. Reducing 0xc0 to 0x01 advertises a
         // different codec string (for example avc1.42011F instead of
         // avc1.42C01F), which conforming Media Source implementations reject.
-        let profile_compatibility = *sps.get(2)?;
+        let profile_compatibility = *sps_bytes.get(2)?;
+        let sps = if self.sps.as_deref() == Some(sps_bytes) {
+            self.sps.clone()?
+        } else {
+            Bytes::copy_from_slice(sps_bytes)
+        };
+        let pps = if self.pps.as_deref() == Some(pps_bytes) {
+            self.pps.clone()?
+        } else {
+            Bytes::copy_from_slice(pps_bytes)
+        };
         Some((
             Config {
                 width,
@@ -1255,10 +1304,7 @@ impl Fmp4Segmenter {
                     picture_parameter_set: pps.clone(),
                 }),
             },
-            H264ConfigSignature {
-                sps: sps.clone(),
-                pps: pps.clone(),
-            },
+            H264ConfigSignature { sps, pps },
         ))
     }
 }
@@ -1457,6 +1503,32 @@ fn ensure_h264_length_prefixed(access_unit: &mut AccessUnit) -> bool {
 }
 
 fn strip_h264_parameter_sets(access_unit: &mut AccessUnit) -> Result<bool, H264SampleError> {
+    let mut scan = access_unit.data.as_ref();
+    let mut has_parameter_set = false;
+    let mut has_empty_nalu = false;
+    let mut has_media_nalu = false;
+    while let Some(nalu) = next_h264_length_prefixed_nalu(&mut scan)? {
+        if nalu.is_empty() {
+            has_empty_nalu = true;
+            continue;
+        }
+        match nalu[0] & NAL_UNIT_TYPE_MASK {
+            NAL_UNIT_TYPE_SEQUENCE_PARAMETER_SET | NAL_UNIT_TYPE_PICTURE_PARAMETER_SET => {
+                has_parameter_set = true;
+            }
+            _ => {
+                has_media_nalu = true;
+            }
+        }
+    }
+
+    if !has_media_nalu {
+        return Ok(false);
+    }
+    if !has_parameter_set && !has_empty_nalu {
+        return Ok(true);
+    }
+
     let mut data = access_unit.data.as_ref();
     let mut sample = BytesMut::with_capacity(access_unit.data.len());
     while let Some(nalu) = next_h264_length_prefixed_nalu(&mut data)? {
@@ -1471,10 +1543,6 @@ fn strip_h264_parameter_sets(access_unit: &mut AccessUnit) -> Result<bool, H264S
                 sample.extend_from_slice(nalu);
             }
         }
-    }
-
-    if sample.is_empty() {
-        return Ok(false);
     }
 
     access_unit.data = sample.freeze();
@@ -2176,6 +2244,38 @@ mod tests {
         assert_eq!(segmenter.video_buf.len(), 1);
         let nalus: Vec<&[u8]> = h264::iterate_avcc(&segmenter.video_buf[0].data, 4).collect();
         assert_eq!(nalus, vec![&media[..]]);
+    }
+
+    #[test]
+    fn strip_h264_parameter_sets_fast_path_avoids_copy_without_sps_or_pps() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(H264_NON_IDR.len() as u32).to_be_bytes());
+        raw.extend_from_slice(H264_NON_IDR);
+        let mut access_unit = h264_access_unit(0, 0);
+        access_unit.data = Bytes::from(raw);
+        let original_ptr = access_unit.data.as_ptr();
+
+        assert_eq!(strip_h264_parameter_sets(&mut access_unit), Ok(true));
+        assert_eq!(access_unit.data.as_ptr(), original_ptr);
+    }
+
+    #[test]
+    fn parse_h264_config_skips_redecoding_identical_sps_and_pps() {
+        let (playlists, _, _) = Playlists::new(Options::default());
+        let mut segmenter = Fmp4Segmenter::new(
+            0,
+            0,
+            playlists,
+            TimestampInput::Ticks90Khz,
+            DEFAULT_MIN_PART_MS,
+        );
+        let mut access_unit = h264_access_unit(0, 0);
+        access_unit.data = h264_sample(H264_SPS_720P, H264_PPS, H264_IDR);
+
+        let (config, signature) = segmenter.parse_h264_config(&access_unit).unwrap();
+        segmenter.install_h264_config(config, signature);
+
+        assert!(segmenter.parse_h264_config(&access_unit).is_none());
     }
 
     #[test]

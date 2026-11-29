@@ -9,7 +9,9 @@
 use crate::fmp4_bridge::{
     Fmp4PartPublisher, Fmp4Segmenter, PublishedOpaquePart, TimestampInput, DEFAULT_MIN_PART_MS,
 };
-use crate::soundkit_v2::{terminalize_soundkit_group, SoundKitV2StreamRef};
+use crate::soundkit_v2::{
+    terminalize_soundkit_group_with_opus, SoundKitV2OpusPacket, SoundKitV2StreamRef,
+};
 use access_unit::{AccessUnit, PSI_STREAM_AUDIO_OPUS, PSI_STREAM_PRIVATE_DATA};
 use boxer::fmp4::{
     opus_packet_info, AudioTrackConfig, OpusAudioConfig, PcmAudioConfig, PcmSampleKind,
@@ -186,8 +188,22 @@ struct OpaquePartSegmenter {
     published_parts: u64,
 }
 
+struct RenditionWorkItem {
+    group: DecodedMultichannelAudioGroup,
+    opus_packets: Option<Vec<SoundKitV2OpusPacket>>,
+}
+
+impl From<DecodedMultichannelAudioGroup> for RenditionWorkItem {
+    fn from(group: DecodedMultichannelAudioGroup) -> Self {
+        Self {
+            group,
+            opus_packets: None,
+        }
+    }
+}
+
 struct RenditionWorker {
-    sender: mpsc::Sender<DecodedMultichannelAudioGroup>,
+    sender: mpsc::Sender<RenditionWorkItem>,
     handle: JoinHandle<()>,
     last_seen: Instant,
 }
@@ -345,12 +361,15 @@ pub async fn run_audio_epoch_hls_worker(
     let mut idle_sweep = tokio::time::interval(AUDIO_EPOCH_IDLE_SWEEP_INTERVAL);
     idle_sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    let extract_opus_packets = config.packaging == AudioEpochHlsPackaging::Fmp4
+        && config.formats.contains(&AudioPayloadKind::Opus);
+
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
             _ = idle_sweep.tick() => {
                 retire_idle_receivers(&mut receivers, Instant::now());
-                retire_idle_rendition_workers(&mut rendition_workers, Instant::now()).await;
+                let _ = retire_idle_rendition_workers(&mut rendition_workers, Instant::now());
             }
             message = input.recv() => {
                 let Some(message) = message else { break; };
@@ -380,13 +399,19 @@ pub async fn run_audio_epoch_hls_worker(
                                 u64::from(group.raptorq_recovered_fragments),
                                 Ordering::Relaxed,
                             );
-                            let group = match terminalize_soundkit_group(group) {
-                                Ok(group) => group,
-                                Err(error) => {
-                                    WORKER_ERRORS.fetch_add(1, Ordering::Relaxed);
-                                    warn!(peer = %message.peer, error = %error, "rejected non-canonical SoundKit v2 group");
-                                    continue;
+                            let (group, opus_packets) = if group.payload_kind == AudioPayloadKind::SoundKitV2
+                                || config.packaging == AudioEpochHlsPackaging::Fmp4
+                            {
+                                match terminalize_soundkit_group_with_opus(group, extract_opus_packets) {
+                                    Ok(terminalized) => terminalized,
+                                    Err(error) => {
+                                        WORKER_ERRORS.fetch_add(1, Ordering::Relaxed);
+                                        warn!(peer = %message.peer, error = %error, "rejected non-canonical SoundKit v2 group");
+                                        continue;
+                                    }
                                 }
+                            } else {
+                                (group, None)
                             };
                             if !config.formats.contains(&group.payload_kind) {
                                 continue;
@@ -394,8 +419,11 @@ pub async fn run_audio_epoch_hls_worker(
                             if let Err(error) = dispatch_group_to_rendition_worker(
                                 &config,
                                 &mut rendition_workers,
-                                group,
-                            ).await {
+                                RenditionWorkItem {
+                                    group,
+                                    opus_packets,
+                                },
+                            ) {
                                 WORKER_ERRORS.fetch_add(1, Ordering::Relaxed);
                                 warn!(peer = %message.peer, error = %error, "failed to dispatch recovered AEP1 group to LL-HLS rendition worker");
                             }
@@ -432,20 +460,31 @@ pub async fn run_audio_epoch_hls_worker(
                     u64::from(group.raptorq_recovered_fragments),
                     Ordering::Relaxed,
                 );
-                let group = match terminalize_soundkit_group(group) {
-                    Ok(group) => group,
-                    Err(error) => {
-                        WORKER_ERRORS.fetch_add(1, Ordering::Relaxed);
-                        warn!(peer = %message.peer, error = %error, "rejected non-canonical SoundKit v2 group");
-                        continue;
+                let (group, opus_packets) = if group.payload_kind == AudioPayloadKind::SoundKitV2
+                    || config.packaging == AudioEpochHlsPackaging::Fmp4
+                {
+                    match terminalize_soundkit_group_with_opus(group, extract_opus_packets) {
+                        Ok(terminalized) => terminalized,
+                        Err(error) => {
+                            WORKER_ERRORS.fetch_add(1, Ordering::Relaxed);
+                            warn!(peer = %message.peer, error = %error, "rejected non-canonical SoundKit v2 group");
+                            continue;
+                        }
                     }
+                } else {
+                    (group, None)
                 };
                 if !config.formats.contains(&group.payload_kind) {
                     continue;
                 }
-                if let Err(error) =
-                    dispatch_group_to_rendition_worker(&config, &mut rendition_workers, group).await
-                {
+                if let Err(error) = dispatch_group_to_rendition_worker(
+                    &config,
+                    &mut rendition_workers,
+                    RenditionWorkItem {
+                        group,
+                        opus_packets,
+                    },
+                ) {
                     WORKER_ERRORS.fetch_add(1, Ordering::Relaxed);
                     warn!(peer = %message.peer, error = %error, "failed to drain AEP1 group into LL-HLS rendition worker");
                 }
@@ -465,15 +504,15 @@ pub async fn run_audio_epoch_hls_worker(
     );
 }
 
-async fn dispatch_group_to_rendition_worker(
+fn dispatch_group_to_rendition_worker(
     config: &AudioEpochHlsConfig,
     workers: &mut HashMap<RenditionKey, RenditionWorker>,
-    group: DecodedMultichannelAudioGroup,
+    item: RenditionWorkItem,
 ) -> Result<(), String> {
     let key = RenditionKey {
-        session_id: group.session_id,
-        group_id: group.group_id,
-        payload_kind: group.payload_kind,
+        session_id: item.group.session_id,
+        group_id: item.group.group_id,
+        payload_kind: item.group.payload_kind,
     };
     let now = Instant::now();
     let sender = match workers.entry(key) {
@@ -496,15 +535,15 @@ async fn dispatch_group_to_rendition_worker(
                 .clone()
         }
     };
-    try_handoff_rendition_group(&sender, key, group)
+    try_handoff_rendition_group(&sender, key, item)
 }
 
 fn try_handoff_rendition_group(
-    sender: &mpsc::Sender<DecodedMultichannelAudioGroup>,
+    sender: &mpsc::Sender<RenditionWorkItem>,
     key: RenditionKey,
-    group: DecodedMultichannelAudioGroup,
+    item: impl Into<RenditionWorkItem>,
 ) -> Result<(), String> {
-    match sender.try_send(group) {
+    match sender.try_send(item.into()) {
         Ok(()) => {
             RENDITION_QUEUE_ENQUEUED.fetch_add(1, Ordering::Relaxed);
             let depth = RENDITION_QUEUE_DEPTH.fetch_add(1, Ordering::Relaxed) + 1;
@@ -540,10 +579,10 @@ fn retire_idle_receivers(receivers: &mut HashMap<SocketAddr, ReceiverState>, now
     }
 }
 
-async fn retire_idle_rendition_workers(
+fn retire_idle_rendition_workers(
     workers: &mut HashMap<RenditionKey, RenditionWorker>,
     now: Instant,
-) {
+) -> Option<JoinHandle<()>> {
     let idle_keys = workers
         .iter()
         .filter_map(|(key, worker)| {
@@ -552,7 +591,7 @@ async fn retire_idle_rendition_workers(
         })
         .collect::<Vec<_>>();
     if idle_keys.is_empty() {
-        return;
+        return None;
     }
 
     let mut idle = HashMap::with_capacity(idle_keys.len());
@@ -562,28 +601,32 @@ async fn retire_idle_rendition_workers(
         }
     }
     let retired = idle.len();
+    let active = workers.len();
     RETIRED_RENDITION_WORKERS.fetch_add(retired as u64, Ordering::Relaxed);
-    stop_rendition_workers(idle).await;
     debug!(
         retired,
-        active = workers.len(),
-        "retired idle AEP1 LL-HLS rendition workers"
+        active, "retiring idle AEP1 LL-HLS rendition workers asynchronously"
     );
+    // Spawn worker teardown so flushing idle renditions never stalls the live
+    // AEP1 receive select! loop.
+    Some(tokio::spawn(stop_rendition_workers(idle)))
 }
 
 async fn run_rendition_worker(
     config: AudioEpochHlsConfig,
     key: RenditionKey,
-    mut input: mpsc::Receiver<DecodedMultichannelAudioGroup>,
+    mut input: mpsc::Receiver<RenditionWorkItem>,
 ) {
     let mut renditions = HashMap::<RenditionKey, RenditionState>::new();
-    while let Some(group) = input.recv().await {
+    while let Some(item) = input.recv().await {
         let _ = RENDITION_QUEUE_DEPTH.fetch_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |depth| Some(depth.saturating_sub(1)),
         );
-        if let Err(error) = package_group(&config, &mut renditions, group).await {
+        if let Err(error) =
+            package_group_with_opus(&config, &mut renditions, item.group, item.opus_packets).await
+        {
             WORKER_ERRORS.fetch_add(1, Ordering::Relaxed);
             warn!(
                 session_id = key.session_id,
@@ -657,10 +700,20 @@ fn new_rendition_packager(
     }
 }
 
+#[cfg(test)]
 async fn package_group(
     config: &AudioEpochHlsConfig,
     renditions: &mut HashMap<RenditionKey, RenditionState>,
     group: DecodedMultichannelAudioGroup,
+) -> Result<(), String> {
+    package_group_with_opus(config, renditions, group, None).await
+}
+
+async fn package_group_with_opus(
+    config: &AudioEpochHlsConfig,
+    renditions: &mut HashMap<RenditionKey, RenditionState>,
+    group: DecodedMultichannelAudioGroup,
+    pre_parsed_opus: Option<Vec<SoundKitV2OpusPacket>>,
 ) -> Result<(), String> {
     if group.flags & AUDIO_GROUP_FLAG_ERASURE != 0 || group.payload.is_empty() {
         return Err(format!(
@@ -758,13 +811,14 @@ async fn package_group(
                 .push(group.payload, duration_ms)
                 .await
         }
-        AudioEpochHlsPackaging::Fmp4 => package_group_as_fmp4(state, group).await,
+        AudioEpochHlsPackaging::Fmp4 => package_group_as_fmp4(state, group, pre_parsed_opus).await,
     }
 }
 
 async fn package_group_as_fmp4(
     state: &mut RenditionState,
     group: DecodedMultichannelAudioGroup,
+    pre_parsed_opus: Option<Vec<SoundKitV2OpusPacket>>,
 ) -> Result<(), String> {
     let audio_config = audio_track_config(&group)?;
     let (packets, stream_type) = match group.payload_kind {
@@ -787,7 +841,28 @@ async fn package_group_as_fmp4(
                 PSI_STREAM_PRIVATE_DATA,
             )
         }
-        AudioPayloadKind::Opus => (raw_opus_packets(&group)?, PSI_STREAM_AUDIO_OPUS),
+        AudioPayloadKind::Opus => {
+            let opus_packets = if let Some(parsed) = pre_parsed_opus {
+                let mut packets = Vec::with_capacity(parsed.len());
+                for packet in parsed {
+                    if packet.encrypted {
+                        return Err(
+                            "encrypted SoundKit Opus cannot be published as public fMP4".to_string(),
+                        );
+                    }
+                    validate_raw_opus_packet(&packet.data, packet.frame_count, group.sample_rate)?;
+                    packets.push(ElementaryAudioPacket {
+                        data: packet.data,
+                        frame_count: packet.frame_count,
+                        id: packet.id,
+                    });
+                }
+                packets
+            } else {
+                raw_opus_packets(&group)?
+            };
+            (opus_packets, PSI_STREAM_AUDIO_OPUS)
+        }
         AudioPayloadKind::SoundKitV2 => {
             return Err("SoundKit v2 group reached fMP4 before terminal decoding".to_string())
         }
@@ -858,11 +933,22 @@ fn audio_track_config(
     }
 }
 
+/// Deterministic stream ID mapping per format band and group ID.
+///
+/// Sequential audio sessions deliberately share the same `stream_id` and
+/// distinguish themselves via `source_epoch` (derived from `session_id`),
+/// while `group_id` is bounded below `OPUS_RENDITION_STREAM_OFFSET` (1000) so
+/// FLAC, Opus, and PCM bands can never overlap.
 fn rendition_stream_id(
     base_stream_id: u64,
     group_id: u16,
     payload_kind: AudioPayloadKind,
 ) -> Result<u64, String> {
+    if u64::from(group_id) >= OPUS_RENDITION_STREAM_OFFSET {
+        return Err(format!(
+            "AEP1 group_id {group_id} exceeds per-format stream band ({OPUS_RENDITION_STREAM_OFFSET})"
+        ));
+    }
     let format_offset = match payload_kind {
         AudioPayloadKind::Flac => 0,
         AudioPayloadKind::Opus => OPUS_RENDITION_STREAM_OFFSET,
@@ -880,7 +966,7 @@ fn rendition_stream_id(
 fn raw_opus_packets(
     group: &DecodedMultichannelAudioGroup,
 ) -> Result<Vec<ElementaryAudioPacket>, String> {
-    let stream = match SoundKitV2StreamRef::parse(&group.payload, false) {
+    let stream = match SoundKitV2StreamRef::parse_without_crc(&group.payload) {
         Ok(stream) => Some(stream),
         Err(_) => None,
     };
@@ -912,7 +998,7 @@ fn raw_opus_packets(
             }
             validate_raw_opus_packet(packet.payload, header.frame_count(), group.sample_rate)?;
             packets.push(ElementaryAudioPacket {
-                data: Bytes::copy_from_slice(packet.payload),
+                data: group.payload.slice_ref(packet.payload),
                 frame_count: header.frame_count(),
                 id: header.id().unwrap_or(group.epoch_id),
             });
@@ -1113,7 +1199,7 @@ mod tests {
         retire_idle_receivers(&mut receivers, now);
         assert!(receivers.is_empty());
 
-        let (sender, mut receiver) = mpsc::channel::<DecodedMultichannelAudioGroup>(1);
+        let (sender, mut receiver) = mpsc::channel::<RenditionWorkItem>(1);
         let handle = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
         let key = RenditionKey {
             session_id: 99,
@@ -1130,8 +1216,10 @@ mod tests {
         )]);
         ACTIVE_RENDITION_WORKERS.fetch_add(1, Ordering::Relaxed);
 
-        retire_idle_rendition_workers(&mut workers, now).await;
+        let reaper = retire_idle_rendition_workers(&mut workers, now)
+            .expect("idle worker should spawn async teardown");
         assert!(workers.is_empty());
+        reaper.await.unwrap();
     }
 
     #[test]
@@ -1605,5 +1693,51 @@ mod tests {
         let error = try_handoff_rendition_group(&sender, key, group).unwrap_err();
         assert!(error.contains("queue is full"));
         assert_eq!(sender.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn retire_idle_rendition_workers_does_not_block_on_slow_worker_teardown() {
+        let now = Instant::now();
+        let idle_since = now
+            .checked_sub(AUDIO_EPOCH_IDLE_TIMEOUT + Duration::from_secs(1))
+            .expect("test instant supports the idle interval");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let worker_release = Arc::clone(&release);
+        let (sender, mut receiver) = mpsc::channel::<RenditionWorkItem>(1);
+        let handle = tokio::spawn(async move {
+            while receiver.recv().await.is_some() {}
+            worker_release.notified().await;
+        });
+        let key = RenditionKey {
+            session_id: 77,
+            group_id: 3,
+            payload_kind: AudioPayloadKind::Opus,
+        };
+        let mut workers = HashMap::from([(
+            key,
+            RenditionWorker {
+                sender,
+                handle,
+                last_seen: idle_since,
+            },
+        )]);
+        ACTIVE_RENDITION_WORKERS.fetch_add(1, Ordering::Relaxed);
+
+        let reaper = retire_idle_rendition_workers(&mut workers, now)
+            .expect("idle worker should spawn async teardown");
+        assert!(workers.is_empty());
+        assert!(!reaper.is_finished());
+
+        release.notify_one();
+        reaper.await.unwrap();
+    }
+
+    #[test]
+    fn rendition_stream_id_rejects_cross_format_band_overlap() {
+        assert_eq!(
+            rendition_stream_id(2001, 999, AudioPayloadKind::Flac).unwrap(),
+            3000
+        );
+        assert!(rendition_stream_id(2001, 1000, AudioPayloadKind::Flac).is_err());
     }
 }
