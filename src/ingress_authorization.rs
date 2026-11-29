@@ -5,8 +5,10 @@
 //! `media-object` frame envelope against a control-installed binding, and
 //! returns an immutable lease before callers read or inspect payload bytes.
 
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::fmt;
+use std::hash::Hash;
 use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -271,7 +273,7 @@ impl fmt::Debug for CurrentPublishBinding {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct BindingKey {
     binding_generation: u64,
     configuration_ref: u32,
@@ -490,13 +492,75 @@ struct AdmissionFingerprint {
     take_id: Option<String>,
 }
 
-struct CapabilityAdmission {
-    fingerprint: AdmissionFingerprint,
+struct ExpiringEntry<V> {
+    value: V,
     expires_at: i64,
 }
 
+/// Bounded map with lazy min-heap expiry eviction.
+///
+/// Avoids O(N) full-table `retain()` scans on every admitted frame while
+/// preserving exact `expires_at <= now` eviction semantics before replay or
+/// capacity checks.
+struct ExpiringMap<K, V> {
+    entries: HashMap<K, ExpiringEntry<V>>,
+    expirations: BinaryHeap<Reverse<(i64, K)>>,
+}
+
+impl<K, V> Default for ExpiringMap<K, V>
+where
+    K: Eq + Hash + Ord,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> ExpiringMap<K, V>
+where
+    K: Eq + Hash + Ord,
+{
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            expirations: BinaryHeap::new(),
+        }
+    }
+
+    fn prune_expired(&mut self, now: i64) {
+        while let Some(Reverse((expires_at, _))) = self.expirations.peek() {
+            if *expires_at > now {
+                break;
+            }
+            let Some(Reverse((_, key))) = self.expirations.pop() else {
+                break;
+            };
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|entry| entry.expires_at <= now)
+            {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    fn maybe_compact(&mut self)
+    where
+        K: Clone,
+    {
+        if self.expirations.len() > self.entries.len().saturating_mul(2).max(64) {
+            self.expirations = self
+                .entries
+                .iter()
+                .map(|(key, entry)| Reverse((entry.expires_at, key.clone())))
+                .collect();
+        }
+    }
+}
+
 struct AdmissionGuard<'a> {
-    admissions: &'a mut BTreeMap<String, CapabilityAdmission>,
+    admissions: &'a Mutex<ExpiringMap<String, AdmissionFingerprint>>,
     fingerprint: AdmissionFingerprint,
     now: i64,
 }
@@ -506,28 +570,42 @@ impl ReplayAdmissionGuard for AdmissionGuard<'_> {
         &mut self,
         admission: ReplayAdmissionV1<'_>,
     ) -> Result<(), ReplayAdmissionRejection> {
-        self.admissions
-            .retain(|_, prior| prior.expires_at > self.now);
-        let capability_id = admission.capability_id.as_str().to_owned();
-        if !self.admissions.contains_key(&capability_id)
-            && self.admissions.len() >= MAX_ACTIVE_PUBLISH_LEASES
-        {
+        let mut table = self
+            .admissions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        table.prune_expired(self.now);
+
+        let capability_id_str = admission.capability_id.as_str();
+        if let Some(existing) = table.entries.get_mut(capability_id_str) {
+            if existing.value == self.fingerprint {
+                if existing.expires_at != admission.expires_at {
+                    existing.expires_at = admission.expires_at;
+                    table
+                        .expirations
+                        .push(Reverse((admission.expires_at, capability_id_str.to_owned())));
+                    table.maybe_compact();
+                }
+                return Ok(());
+            }
+            return Err(ReplayAdmissionRejection::Replay);
+        }
+
+        if table.entries.len() >= MAX_ACTIVE_PUBLISH_LEASES {
             return Err(ReplayAdmissionRejection::Capacity);
         }
-        match self.admissions.entry(capability_id) {
-            Entry::Vacant(entry) => {
-                entry.insert(CapabilityAdmission {
-                    fingerprint: self.fingerprint.clone(),
-                    expires_at: admission.expires_at,
-                });
-                Ok(())
-            }
-            Entry::Occupied(mut entry) if entry.get().fingerprint == self.fingerprint => {
-                entry.get_mut().expires_at = admission.expires_at;
-                Ok(())
-            }
-            Entry::Occupied(_) => Err(ReplayAdmissionRejection::Replay),
-        }
+        let capability_id = capability_id_str.to_owned();
+        table.entries.insert(
+            capability_id.clone(),
+            ExpiringEntry {
+                value: self.fingerprint.clone(),
+                expires_at: admission.expires_at,
+            },
+        );
+        table
+            .expirations
+            .push(Reverse((admission.expires_at, capability_id)));
+        Ok(())
     }
 }
 
@@ -535,11 +613,6 @@ impl ReplayAdmissionGuard for AdmissionGuard<'_> {
 struct SequenceWindow {
     highest: u64,
     seen: u128,
-}
-
-struct SequenceAdmission {
-    window: SequenceWindow,
-    expires_at: i64,
 }
 
 impl SequenceWindow {
@@ -783,8 +856,8 @@ pub struct PublishIngressGate {
     mode: PublishAuthorizationMode,
     verifier: Arc<dyn PublishLeaseVerifier>,
     registry: Arc<PublishBindingRegistry>,
-    capability_admissions: Mutex<BTreeMap<String, CapabilityAdmission>>,
-    sequence_windows: Mutex<BTreeMap<(String, BindingKey), SequenceAdmission>>,
+    capability_admissions: Mutex<ExpiringMap<String, AdmissionFingerprint>>,
+    sequence_windows: Mutex<ExpiringMap<(String, BindingKey), SequenceWindow>>,
     metrics: GateMetrics,
 }
 
@@ -799,8 +872,8 @@ impl PublishIngressGate {
             mode,
             verifier,
             registry,
-            capability_admissions: Mutex::new(BTreeMap::new()),
-            sequence_windows: Mutex::new(BTreeMap::new()),
+            capability_admissions: Mutex::new(ExpiringMap::new()),
+            sequence_windows: Mutex::new(ExpiringMap::new()),
             metrics: GateMetrics::default(),
         }
     }
@@ -1032,12 +1105,11 @@ impl PublishIngressGate {
             now: request.now_unix_seconds,
             clock_skew_seconds: binding.clock_skew_seconds,
         };
-        let mut admissions = self
-            .capability_admissions
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Do NOT lock `capability_admissions` around Ed25519 signature
+        // verification and claims parsing; `AdmissionGuard::check_and_admit`
+        // acquires the mutex only after verification succeeds.
         let mut guard = AdmissionGuard {
-            admissions: &mut admissions,
+            admissions: &self.capability_admissions,
             fingerprint,
             now: request.now_unix_seconds,
         };
@@ -1045,7 +1117,6 @@ impl PublishIngressGate {
             .verifier
             .authorize(request.compact_jws, &context, &mut guard)
             .map_err(map_verifier_error)?;
-        drop(admissions);
 
         if request.now_unix_seconds >= verified.expires_at {
             return Err(PublishIngressError::new(
@@ -1075,27 +1146,41 @@ impl PublishIngressGate {
             .sequence_windows
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sequences.retain(|_, prior| prior.expires_at > request.now_unix_seconds);
+        sequences.prune_expired(request.now_unix_seconds);
         let sequence_key = (verified.capability_id, key);
-        if !sequences.contains_key(&sequence_key) && sequences.len() >= MAX_ACTIVE_PUBLISH_LEASES {
-            return Err(PublishIngressError::new(
-                PublishRejectionCode::CapabilityRejected,
-                "admission_capacity",
-            ));
-        }
-        let sequence_admitted = match sequences.entry(sequence_key) {
-            Entry::Vacant(entry) => {
-                entry.insert(SequenceAdmission {
-                    window: SequenceWindow::first(envelope.sequence()),
+        let sequence_admitted = if let Some(existing) = sequences.entries.get_mut(&sequence_key) {
+            let expiry_changed = existing.expires_at != verified.expires_at;
+            if expiry_changed {
+                existing.expires_at = verified.expires_at;
+            }
+            let admitted = existing.value.admit(envelope.sequence());
+            if expiry_changed {
+                sequences
+                    .expirations
+                    .push(Reverse((verified.expires_at, sequence_key)));
+                sequences.maybe_compact();
+            }
+            admitted
+        } else {
+            if sequences.entries.len() >= MAX_ACTIVE_PUBLISH_LEASES {
+                return Err(PublishIngressError::new(
+                    PublishRejectionCode::CapabilityRejected,
+                    "admission_capacity",
+                ));
+            }
+            sequences.entries.insert(
+                sequence_key.clone(),
+                ExpiringEntry {
+                    value: SequenceWindow::first(envelope.sequence()),
                     expires_at: verified.expires_at,
-                });
-                true
-            }
-            Entry::Occupied(mut entry) => {
-                entry.get_mut().expires_at = verified.expires_at;
-                entry.get_mut().window.admit(envelope.sequence())
-            }
+                },
+            );
+            sequences
+                .expirations
+                .push(Reverse((verified.expires_at, sequence_key)));
+            true
         };
+        drop(sequences);
         if !sequence_admitted {
             return Err(PublishIngressError::new(
                 PublishRejectionCode::FrameReplay,
@@ -1427,4 +1512,178 @@ pub fn gate_from_bootstrap_json(
         )?)?;
     }
     Ok(PublishIngressGate::new(mode, Arc::new(verifier), registry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    use media_object::{
+        CapabilityId, ContributorId, EndpointId, MediaConfigurationId,
+        MediaFrameConfigurationV1Params, MediaFrameEnvelopeV1Params, ParticipantId, SessionId,
+        SessionMediaIdentityV1Params, SourceId, TenantId,
+    };
+
+    #[test]
+    fn expiring_map_evicts_expired_entries_and_preserves_renewed_ones() {
+        let mut map = ExpiringMap::<String, u32>::new();
+        map.entries.insert(
+            "a".to_owned(),
+            ExpiringEntry {
+                value: 1,
+                expires_at: 100,
+            },
+        );
+        map.expirations.push(Reverse((100, "a".to_owned())));
+        map.entries.insert(
+            "b".to_owned(),
+            ExpiringEntry {
+                value: 2,
+                expires_at: 200,
+            },
+        );
+        map.expirations.push(Reverse((200, "b".to_owned())));
+
+        // Renew "a" to 300; stale heap entry at 100 must NOT evict it at now=150.
+        map.entries.get_mut("a").unwrap().expires_at = 300;
+        map.expirations.push(Reverse((300, "a".to_owned())));
+
+        map.prune_expired(150);
+        assert!(map.entries.contains_key("a"));
+        assert!(map.entries.contains_key("b"));
+
+        map.prune_expired(200);
+        assert!(map.entries.contains_key("a"));
+        assert!(!map.entries.contains_key("b"));
+
+        map.prune_expired(300);
+        assert!(map.entries.is_empty());
+    }
+
+    struct BarrierVerifier {
+        barrier: Arc<Barrier>,
+    }
+
+    impl PublishLeaseVerifier for BarrierVerifier {
+        fn authorize(
+            &self,
+            compact_jws: &str,
+            context: &CurrentMediaAuthorizationContextV1<'_>,
+            guard: &mut dyn ReplayAdmissionGuard,
+        ) -> Result<VerifiedPublishCapability, CapabilityVerifierError> {
+            // Both threads must reach this point concurrently. If the gate
+            // held `capability_admissions` across verifier.authorize(), the
+            // second thread would block on the mutex and deadlock here.
+            self.barrier.wait();
+            let capability_id = CapabilityId::new(compact_jws).unwrap();
+            guard
+                .check_and_admit(ReplayAdmissionV1 {
+                    capability_id: &capability_id,
+                    session_id: context.session_id,
+                    endpoint_id: context.endpoint_id,
+                    edge_id: context.edge_id,
+                    operation: context.operation,
+                    expires_at: context.now + 60,
+                })
+                .unwrap();
+            Ok(VerifiedPublishCapability {
+                capability_id: compact_jws.to_owned(),
+                expires_at: context.now + 60,
+                max_channels: 2,
+                max_bitrate: 1_000_000,
+                max_datagram_bytes: 1_200,
+            })
+        }
+    }
+
+    #[test]
+    fn authorize_does_not_hold_admission_mutex_during_verification() {
+        let identity = SessionMediaIdentityV1::new(SessionMediaIdentityV1Params {
+            tenant_id: TenantId::new("ten_wavey").unwrap(),
+            session_id: SessionId::new("ses_concurrent").unwrap(),
+            session_epoch: 1,
+            participant_id: ParticipantId::new("par_1").unwrap(),
+            endpoint_id: EndpointId::new("ep_1").unwrap(),
+            contributor_id: ContributorId::new("con_1").unwrap(),
+            source_id: Some(SourceId::new("src_1").unwrap()),
+            media_class: MediaClass::Source,
+            audience_id: None,
+            take_id: None,
+            topology_generation: 1,
+        })
+        .unwrap();
+        let configuration = MediaFrameConfigurationV1::new(MediaFrameConfigurationV1Params {
+            configuration_id: MediaConfigurationId::new("cfg_1").unwrap(),
+            binding_generation: 1,
+            configuration_ref: 1,
+            configuration_epoch: 1,
+            identity,
+            payload_format: MediaFramePayloadFormat::Opus,
+            capture_timebase_hz: 48_000,
+            channel_count: 2,
+            max_payload_bytes: 4_096,
+            capture_disposition: MediaCaptureDisposition::Recordable,
+        })
+        .unwrap();
+        let registry = Arc::new(PublishBindingRegistry::new());
+        registry
+            .install(
+                CurrentPublishBinding::new(
+                    configuration,
+                    77,
+                    1,
+                    1,
+                    1,
+                    None,
+                    Operation::Publish,
+                    EdgeId::new("edge_lon").unwrap(),
+                    0,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let gate = Arc::new(PublishIngressGate::new(
+            PublishAuthorizationMode::Enforce,
+            Arc::new(BarrierVerifier {
+                barrier: Arc::new(Barrier::new(2)),
+            }),
+            registry,
+        ));
+
+        std::thread::scope(|scope| {
+            let handles = [1_u64, 2_u64]
+                .into_iter()
+                .map(|seq| {
+                    let gate = Arc::clone(&gate);
+                    scope.spawn(move || {
+                        let envelope = MediaFrameEnvelopeV1::new(MediaFrameEnvelopeV1Params {
+                            binding_generation: 1,
+                            configuration_ref: 1,
+                            configuration_epoch: 1,
+                            sequence: seq,
+                            capture_pts: 48_000 * seq as i64,
+                            duration_ticks: 960,
+                            payload_bytes: 480,
+                        })
+                        .unwrap()
+                        .to_canonical_json_vec()
+                        .unwrap();
+                        let cap = format!("cap_thread_{seq}");
+                        gate.authorize(&PublishIngressRequest {
+                            compact_jws: &cap,
+                            envelope_json: &envelope,
+                            content_length: 480,
+                            legacy_stream_id: 77,
+                            now_unix_seconds: 1_784_131_220,
+                        })
+                        .unwrap();
+                    })
+                })
+                .collect::<Vec<_>>();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+    }
 }

@@ -92,6 +92,10 @@ const CONTRIB_STATUS_EVENTS_PATH: &str = "/api/status/events";
 const CONTRIB_METRICS_PATH: &str = "/metrics";
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 const DAW_MEDIA_RECEIVE_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+const MESH_UDP_SEND_BUFFER_BYTES: usize = 16 * 1024 * 1024;
+const DAW_MEDIA_DECODER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const DAW_MEDIA_DECODER_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+const MAX_DAW_MEDIA_DECODERS: usize = 256;
 const MULTICHANNEL_AUDIO_TRANSPORT_MAGIC: &[u8] = b"AEP1";
 const ENCRYPTED_AUDIO_TRANSPORT_MAGIC: &[u8] = b"ACE1";
 const DAW_CONTROL_MAGIC: &[u8] = b"WAVEY-DAW-";
@@ -195,15 +199,31 @@ fn record_daw_media_udp_socket_inode(socket: &UdpSocket) {
 #[cfg(not(target_os = "linux"))]
 fn record_daw_media_udp_socket_inode(_socket: &UdpSocket) {}
 
+fn daw_media_udp_socket_drops_for_inode(inode: u64) -> Option<u64> {
+    ["/proc/net/udp", "/proc/net/udp6"]
+        .into_iter()
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .find_map(|table| linux_udp_socket_drops_from_table(&table, inode))
+}
+
+#[cfg(test)]
 fn daw_media_udp_socket_drops() -> Option<u64> {
     let inode = DAW_MEDIA_UDP_SOCKET_INODE.load(Ordering::Relaxed);
     if inode == 0 {
         return None;
     }
-    ["/proc/net/udp", "/proc/net/udp6"]
-        .into_iter()
-        .filter_map(|path| std::fs::read_to_string(path).ok())
-        .find_map(|table| linux_udp_socket_drops_from_table(&table, inode))
+    daw_media_udp_socket_drops_for_inode(inode)
+}
+
+async fn daw_media_udp_socket_drops_async() -> Option<u64> {
+    let inode = DAW_MEDIA_UDP_SOCKET_INODE.load(Ordering::Relaxed);
+    if inode == 0 {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || daw_media_udp_socket_drops_for_inode(inode))
+        .await
+        .ok()
+        .flatten()
 }
 
 fn should_log_audio_epoch_hls_drop(dropped_total: u64) -> bool {
@@ -945,7 +965,7 @@ enum RelayPipelineStage {
 }
 
 struct RelaySessionPublisher {
-    encoder: Mutex<RaptorQObjectEncoder>,
+    encoders: Vec<Mutex<RaptorQObjectEncoder>>,
     primary: PrivateUdpTransport,
     secondary: Option<PrivateUdpTransport>,
     secondary_seed_source: bool,
@@ -1064,9 +1084,12 @@ impl RelaySessionPublisher {
             primary_path_metrics,
             secondary_path_metrics,
         ));
+        let encoders = (0..PUBLICATION_WORKERS)
+            .map(|_| Mutex::new(encoder.clone()))
+            .collect();
 
         Ok(Some(Self {
-            encoder: Mutex::new(encoder),
+            encoders,
             primary,
             secondary,
             secondary_seed_source: args.relay_secondary_seed_source,
@@ -1074,6 +1097,22 @@ impl RelaySessionPublisher {
             subscription_id: SubscriptionId::new(args.relay_subscription_id)?,
             telemetry,
         }))
+    }
+
+    fn encoder_shard(&self, object: &MediaObject) -> usize {
+        let stream = object.key().stream();
+        let index = stream.parse::<u64>().map_or_else(
+            |_| {
+                let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+                for byte in stream.as_bytes() {
+                    hash ^= u64::from(*byte);
+                    hash = hash.wrapping_mul(0x0100_0000_01b3);
+                }
+                hash as usize
+            },
+            |stream_id| stream_id as usize,
+        );
+        index % self.encoders.len()
     }
 
     async fn publish_object(&self, object: &MediaObject) -> Result<RelayPublishOutcome> {
@@ -1096,7 +1135,8 @@ impl RelaySessionPublisher {
             bail!("canonical media object expired before RelaySession encoding");
         }
         let encode_wait_started = Instant::now();
-        let mut encoder = self.encoder.lock().await;
+        let shard = self.encoder_shard(object);
+        let mut encoder = self.encoders[shard].lock().await;
         self.telemetry.record_relay_session_stage_duration(
             RelayPipelineStage::EncodeWait,
             encode_wait_started.elapsed(),
@@ -1139,28 +1179,34 @@ impl RelaySessionPublisher {
             schedule_started.elapsed(),
         );
 
-        let primary_lane = async {
-            for symbol in source_symbols.iter().cloned() {
+        let (primary_repair, secondary_repair) = if repair_uses_primary {
+            (repair_symbols, Vec::new())
+        } else {
+            (Vec::new(), repair_symbols)
+        };
+        let secondary_source = if self.secondary.is_some() && self.secondary_seed_source {
+            source_symbols.clone()
+        } else {
+            Vec::new()
+        };
+        let primary_lane = async move {
+            for symbol in source_symbols {
                 self.send_symbol(&self.primary, RelayCarrierPath::Primary, symbol)
                     .await?;
             }
-            if repair_uses_primary {
-                for symbol in repair_symbols.iter().cloned() {
-                    self.send_symbol(&self.primary, RelayCarrierPath::Primary, symbol)
-                        .await?;
-                }
+            for symbol in primary_repair {
+                self.send_symbol(&self.primary, RelayCarrierPath::Primary, symbol)
+                    .await?;
             }
             Ok::<(), anyhow::Error>(())
         };
-        let secondary_lane = async {
+        let secondary_lane = async move {
             if let Some(secondary) = self.secondary.as_ref() {
-                if self.secondary_seed_source {
-                    for symbol in source_symbols.iter().cloned() {
-                        self.send_symbol(secondary, RelayCarrierPath::Secondary, symbol)
-                            .await?;
-                    }
+                for symbol in secondary_source {
+                    self.send_symbol(secondary, RelayCarrierPath::Secondary, symbol)
+                        .await?;
                 }
-                for symbol in repair_symbols.iter().cloned() {
+                for symbol in secondary_repair {
                     self.send_symbol(secondary, RelayCarrierPath::Secondary, symbol)
                         .await?;
                 }
@@ -1477,6 +1523,7 @@ impl MeshForwarder {
                     args.mesh_fec_target
                 )
             })?;
+        configure_udp_send_buffer(&byte_socket, "mesh byte FEC", args.mesh_fec_target);
         let media_socket = UdpSocket::bind(local_sender_addr(args.mesh_media_fec_target))
             .await
             .with_context(|| {
@@ -1485,6 +1532,7 @@ impl MeshForwarder {
                     args.mesh_media_fec_target
                 )
             })?;
+        configure_udp_send_buffer(&media_socket, "mesh media FEC", args.mesh_media_fec_target);
 
         let source_epoch = now_unix_us().max(1);
         telemetry
@@ -1816,7 +1864,7 @@ struct QueuedAudioEpochIngressDatagram {
 fn handoff_audio_epoch_hls_datagram(
     tx: Option<&mpsc::Sender<AudioEpochHlsDatagram>>,
     peer: SocketAddr,
-    datagram: &[u8],
+    bytes: Bytes,
 ) {
     let Some(tx) = tx else {
         return;
@@ -1837,10 +1885,7 @@ fn handoff_audio_epoch_hls_datagram(
         return;
     }
 
-    if let Err(error) = tx.try_send(AudioEpochHlsDatagram {
-        peer,
-        bytes: Bytes::copy_from_slice(datagram),
-    }) {
+    if let Err(error) = tx.try_send(AudioEpochHlsDatagram { peer, bytes }) {
         let depth = tx.max_capacity().saturating_sub(tx.capacity()) as u64;
         AUDIO_EPOCH_HLS_QUEUE_DEPTH.store(depth, Ordering::Relaxed);
         AUDIO_EPOCH_HLS_QUEUE_MAX_DEPTH.fetch_max(depth, Ordering::Relaxed);
@@ -1865,7 +1910,7 @@ fn handoff_audio_epoch_hls_datagram(
 fn handoff_audio_epoch_mesh_datagram(
     tx: Option<&mpsc::Sender<QueuedAudioEpochIngressDatagram>>,
     peer: SocketAddr,
-    datagram: &[u8],
+    bytes: Bytes,
 ) {
     let Some(tx) = tx else {
         return;
@@ -1888,7 +1933,7 @@ fn handoff_audio_epoch_mesh_datagram(
 
     if let Err(error) = tx.try_send(QueuedAudioEpochIngressDatagram {
         peer,
-        bytes: Bytes::copy_from_slice(datagram),
+        bytes,
         enqueued_at: Instant::now(),
     }) {
         let depth = tx.max_capacity().saturating_sub(tx.capacity()) as u64;
@@ -2031,6 +2076,20 @@ async fn run_audio_epoch_mesh_forward_worker(
     }
 }
 
+struct DawMediaDecoderState {
+    decoder: MediaFecDecoder,
+    last_seen: Instant,
+}
+
+fn retire_idle_daw_media_decoders(
+    decoders: &mut HashMap<SocketAddr, DawMediaDecoderState>,
+    now: Instant,
+) {
+    decoders.retain(|_, state| {
+        now.saturating_duration_since(state.last_seen) < DAW_MEDIA_DECODER_IDLE_TIMEOUT
+    });
+}
+
 async fn run_daw_media_udp_ingest(
     socket: UdpSocket,
     forwarder: Arc<MeshForwarder>,
@@ -2039,7 +2098,9 @@ async fn run_daw_media_udp_ingest(
     mut shutdown_rx: watch::Receiver<()>,
 ) -> Result<()> {
     let bind = socket.local_addr()?;
-    let mut decoders = HashMap::<SocketAddr, MediaFecDecoder>::new();
+    let mut decoders = HashMap::<SocketAddr, DawMediaDecoderState>::new();
+    let mut idle_sweep = interval(DAW_MEDIA_DECODER_IDLE_SWEEP_INTERVAL);
+    idle_sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut buf = vec![0u8; 65_536];
 
     loop {
@@ -2047,6 +2108,9 @@ async fn run_daw_media_udp_ingest(
             _ = shutdown_rx.changed() => {
                 info!(bind = %bind, "DAW media UDP relay shutting down");
                 return Ok(());
+            }
+            _ = idle_sweep.tick() => {
+                retire_idle_daw_media_decoders(&mut decoders, Instant::now());
             }
             received = socket.recv_from(&mut buf) => {
                 let (len, peer) = received?;
@@ -2065,14 +2129,51 @@ async fn run_daw_media_udp_ingest(
                 }
 
                 if is_audio_transport_datagram(datagram) {
-                    handoff_audio_epoch_hls_datagram(audio_epoch_hls_tx.as_ref(), peer, datagram);
-                    handoff_audio_epoch_mesh_datagram(audio_epoch_mesh_tx.as_ref(), peer, datagram);
+                    match (audio_epoch_hls_tx.as_ref(), audio_epoch_mesh_tx.as_ref()) {
+                        (Some(hls_tx), Some(mesh_tx)) => {
+                            let bytes = Bytes::copy_from_slice(datagram);
+                            handoff_audio_epoch_hls_datagram(Some(hls_tx), peer, bytes.clone());
+                            handoff_audio_epoch_mesh_datagram(Some(mesh_tx), peer, bytes);
+                        }
+                        (Some(hls_tx), None) => {
+                            handoff_audio_epoch_hls_datagram(
+                                Some(hls_tx),
+                                peer,
+                                Bytes::copy_from_slice(datagram),
+                            );
+                        }
+                        (None, Some(mesh_tx)) => {
+                            handoff_audio_epoch_mesh_datagram(
+                                Some(mesh_tx),
+                                peer,
+                                Bytes::copy_from_slice(datagram),
+                            );
+                        }
+                        (None, None) => {}
+                    }
                     continue;
                 }
 
+                let now = Instant::now();
+                if !decoders.contains_key(&peer) && decoders.len() >= MAX_DAW_MEDIA_DECODERS {
+                    retire_idle_daw_media_decoders(&mut decoders, now);
+                    if decoders.len() >= MAX_DAW_MEDIA_DECODERS {
+                        if let Some(oldest_peer) = decoders
+                            .iter()
+                            .min_by_key(|(_, state)| state.last_seen)
+                            .map(|(addr, _)| *addr)
+                        {
+                            decoders.remove(&oldest_peer);
+                        }
+                    }
+                }
                 let decoded = {
-                    let decoder = decoders.entry(peer).or_default();
-                    decoder.push_datagram(datagram)
+                    let state = decoders.entry(peer).or_insert_with(|| DawMediaDecoderState {
+                        decoder: MediaFecDecoder::default(),
+                        last_seen: now,
+                    });
+                    state.last_seen = now;
+                    state.decoder.push_datagram(datagram)
                 };
                 match decoded {
                     Ok(Some(frame)) => {
@@ -2112,6 +2213,43 @@ async fn run_daw_media_udp_ingest(
             }
         }
     }
+}
+
+fn configure_udp_send_buffer(socket: &UdpSocket, label: &str, target: SocketAddr) {
+    let socket_ref = SockRef::from(socket);
+    for requested in [
+        MESH_UDP_SEND_BUFFER_BYTES,
+        8 * 1024 * 1024,
+        4 * 1024 * 1024,
+    ] {
+        if socket_ref.set_send_buffer_size(requested).is_ok() {
+            let send_buffer_bytes = socket_ref.send_buffer_size().unwrap_or(0);
+            if send_buffer_bytes < MESH_UDP_SEND_BUFFER_BYTES {
+                debug!(
+                    label,
+                    %target,
+                    requested_bytes = MESH_UDP_SEND_BUFFER_BYTES,
+                    send_buffer_bytes,
+                    "configured mesh UDP send buffer below preferred size"
+                );
+            } else {
+                info!(
+                    label,
+                    %target,
+                    requested_bytes = MESH_UDP_SEND_BUFFER_BYTES,
+                    send_buffer_bytes,
+                    "configured mesh UDP send buffer"
+                );
+            }
+            return;
+        }
+    }
+    warn!(
+        label,
+        %target,
+        requested_bytes = MESH_UDP_SEND_BUFFER_BYTES,
+        "could not raise mesh UDP send buffer; keeping OS default"
+    );
 }
 
 async fn bind_daw_media_udp_socket(bind: SocketAddr) -> Result<UdpSocket> {
@@ -2169,26 +2307,35 @@ impl Fmp4PartPublisher for MeshForwarder {
             .map_err(|error| error.to_string())?;
         let (initialization_key, configuration_epoch, slot_init) =
             if let Some((object, epoch)) = initialization {
-                let initialization_envelope =
-                    encode_canonical_media_object(&object).map_err(|error| error.to_string())?;
-                if !self.relay_exclusive {
-                    self.forward_stream_slot(part.stream_id, &initialization_envelope)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                }
-                if let Some(relay) = &self.relay {
-                    let outcome = relay
-                        .publish_object(&object)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    trace!(
-                        stream_id = part.stream_id,
-                        object_key = ?outcome.announcement.key,
-                        source_symbols = outcome.source_symbols,
-                        repair_symbols = outcome.repair_symbols,
-                        "published canonical fMP4 initialization through RelaySession"
-                    );
-                }
+                let legacy_fut = async {
+                    if !self.relay_exclusive {
+                        let initialization_envelope = encode_canonical_media_object(&object)
+                            .map_err(|error| error.to_string())?;
+                        self.forward_stream_slot(part.stream_id, &initialization_envelope)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                    }
+                    Ok::<(), String>(())
+                };
+                let relay_fut = async {
+                    if let Some(relay) = &self.relay {
+                        let outcome = relay
+                            .publish_object(&object)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        trace!(
+                            stream_id = part.stream_id,
+                            object_key = ?outcome.announcement.key,
+                            source_symbols = outcome.source_symbols,
+                            repair_symbols = outcome.repair_symbols,
+                            "published canonical fMP4 initialization through RelaySession"
+                        );
+                    }
+                    Ok::<(), String>(())
+                };
+                let (legacy_result, relay_result) = tokio::join!(legacy_fut, relay_fut);
+                legacy_result?;
+                relay_result?;
                 let key = object.key().clone();
                 self.fmp4_initializations
                     .lock()
@@ -2242,28 +2389,36 @@ impl Fmp4PartPublisher for MeshForwarder {
             self.estimated_clock_error_ns,
         )
         .map_err(|error| error.to_string())?;
-        let media =
-            encode_canonical_media_object(&media_object).map_err(|error| error.to_string())?;
-        if !self.relay_exclusive {
-            self.forward_stream_slot(part.stream_id, &media)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-
-        if let Some(relay) = &self.relay {
-            let outcome = relay
-                .publish_object(&media_object)
-                .await
-                .map_err(|error| error.to_string())?;
-            trace!(
-                stream_id = part.stream_id,
-                sequence = part.sequence,
-                object_key = ?outcome.announcement.key,
-                source_symbols = outcome.source_symbols,
-                repair_symbols = outcome.repair_symbols,
-                "published canonical fMP4 object through RelaySession"
-            );
-        }
+        let legacy_fut = async {
+            if !self.relay_exclusive {
+                let media = encode_canonical_media_object(&media_object)
+                    .map_err(|error| error.to_string())?;
+                self.forward_stream_slot(part.stream_id, &media)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<(), String>(())
+        };
+        let relay_fut = async {
+            if let Some(relay) = &self.relay {
+                let outcome = relay
+                    .publish_object(&media_object)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                trace!(
+                    stream_id = part.stream_id,
+                    sequence = part.sequence,
+                    object_key = ?outcome.announcement.key,
+                    source_symbols = outcome.source_symbols,
+                    repair_symbols = outcome.repair_symbols,
+                    "published canonical fMP4 object through RelaySession"
+                );
+            }
+            Ok::<(), String>(())
+        };
+        let (legacy_result, relay_result) = tokio::join!(legacy_fut, relay_fut);
+        legacy_result?;
+        relay_result?;
         Ok(())
     }
 
@@ -2282,26 +2437,36 @@ impl Fmp4PartPublisher for MeshForwarder {
             self.estimated_clock_error_ns,
         )
         .map_err(|error| error.to_string())?;
-        let encoded = encode_canonical_media_object(&object).map_err(|error| error.to_string())?;
-        if !self.relay_exclusive {
-            self.forward_stream_slot(part.stream_id, &encoded)
-                .await
-                .map_err(|error| error.to_string())?;
-        }
-        if let Some(relay) = &self.relay {
-            let outcome = relay
-                .publish_object(&object)
-                .await
-                .map_err(|error| error.to_string())?;
-            trace!(
-                stream_id = part.stream_id,
-                sequence = part.sequence,
-                object_key = ?outcome.announcement.key,
-                source_symbols = outcome.source_symbols,
-                repair_symbols = outcome.repair_symbols,
-                "published canonical opaque audio part through RelaySession"
-            );
-        }
+        let legacy_fut = async {
+            if !self.relay_exclusive {
+                let encoded = encode_canonical_media_object(&object)
+                    .map_err(|error| error.to_string())?;
+                self.forward_stream_slot(part.stream_id, &encoded)
+                    .await
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok::<(), String>(())
+        };
+        let relay_fut = async {
+            if let Some(relay) = &self.relay {
+                let outcome = relay
+                    .publish_object(&object)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                trace!(
+                    stream_id = part.stream_id,
+                    sequence = part.sequence,
+                    object_key = ?outcome.announcement.key,
+                    source_symbols = outcome.source_symbols,
+                    repair_symbols = outcome.repair_symbols,
+                    "published canonical opaque audio part through RelaySession"
+                );
+            }
+            Ok::<(), String>(())
+        };
+        let (legacy_result, relay_result) = tokio::join!(legacy_fut, relay_fut);
+        legacy_result?;
+        relay_result?;
         Ok(())
     }
 }
@@ -2335,30 +2500,22 @@ impl QueuedPublication {
 struct BoundedFmp4Publisher {
     senders: Vec<mpsc::Sender<QueuedPublication>>,
     telemetry: Arc<IngestTelemetry>,
-    canonical_sequences: Mutex<HashMap<u64, u64>>,
 }
 
 #[async_trait::async_trait]
 impl Fmp4PartPublisher for BoundedFmp4Publisher {
     async fn publish_fmp4_part(
         &self,
-        mut part: PublishedFmp4Part,
+        part: PublishedFmp4Part,
     ) -> std::result::Result<(), String> {
         let stream_id = part.stream_id;
         let stream_idx = part.stream_idx;
-        let mut sequences = self.canonical_sequences.lock().await;
-        let next = sequences.entry(stream_id).or_insert(0);
-        part.sequence = *next;
         let sequence = part.sequence;
         let shard = stream_id as usize % self.senders.len();
         let result = self.senders[shard].try_send(QueuedPublication::Fmp4 {
             part,
             enqueued_at: Instant::now(),
         });
-        if result.is_ok() {
-            *next = next.saturating_add(1);
-        }
-        drop(sequences);
         enqueue_publication_result(result, stream_id, stream_idx, sequence, &self.telemetry)
     }
 
@@ -2372,22 +2529,15 @@ impl Fmp4PartPublisher for BoundedFmp4Publisher {
 
     async fn publish_opaque_part(
         &self,
-        mut part: PublishedOpaquePart,
+        part: PublishedOpaquePart,
     ) -> std::result::Result<(), String> {
         let stream_id = part.stream_id;
-        let mut sequences = self.canonical_sequences.lock().await;
-        let next = sequences.entry(stream_id).or_insert(0);
-        part.sequence = *next;
         let sequence = part.sequence;
         let shard = stream_id as usize % self.senders.len();
         let result = self.senders[shard].try_send(QueuedPublication::Opaque {
             part,
             enqueued_at: Instant::now(),
         });
-        if result.is_ok() {
-            *next = next.saturating_add(1);
-        }
-        drop(sequences);
         enqueue_publication_result(result, stream_id, stream_id as usize, sequence, &self.telemetry)
     }
 }
@@ -2457,11 +2607,7 @@ fn start_bounded_publication_pipeline(
     );
     PUBLICATION_QUEUE_DEPTH.store(0, Ordering::Relaxed);
     (
-        Arc::new(BoundedFmp4Publisher {
-            senders,
-            telemetry,
-            canonical_sequences: Mutex::new(HashMap::new()),
-        }),
+        Arc::new(BoundedFmp4Publisher { senders, telemetry }),
         tasks,
     )
 }
@@ -2473,8 +2619,9 @@ async fn run_publication_worker(
     mut input: mpsc::Receiver<QueuedPublication>,
     mut shutdown_rx: watch::Receiver<()>,
 ) {
-    let mut initializations = HashMap::<u64, Bytes>::new();
-    let mut force_initialization = std::collections::HashSet::<u64>::new();
+    let mut canonical_sequences = HashMap::<StreamSourceEpoch, u64>::new();
+    let mut initializations = HashMap::<StreamSourceEpoch, Bytes>::new();
+    let mut force_initialization = std::collections::HashSet::<StreamSourceEpoch>::new();
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
@@ -2484,6 +2631,7 @@ async fn run_publication_worker(
                     shard,
                     &inner,
                     &telemetry,
+                    &mut canonical_sequences,
                     &mut initializations,
                     &mut force_initialization,
                     publication,
@@ -2496,6 +2644,7 @@ async fn run_publication_worker(
             shard,
             &inner,
             &telemetry,
+            &mut canonical_sequences,
             &mut initializations,
             &mut force_initialization,
             publication,
@@ -2508,8 +2657,9 @@ async fn process_queued_publication(
     shard: usize,
     inner: &Arc<dyn Fmp4PartPublisher>,
     telemetry: &IngestTelemetry,
-    initializations: &mut HashMap<u64, Bytes>,
-    force_initialization: &mut std::collections::HashSet<u64>,
+    canonical_sequences: &mut HashMap<StreamSourceEpoch, u64>,
+    initializations: &mut HashMap<StreamSourceEpoch, Bytes>,
+    force_initialization: &mut std::collections::HashSet<StreamSourceEpoch>,
     publication: QueuedPublication,
 ) {
     PUBLICATION_QUEUE_DEPTH
@@ -2522,10 +2672,14 @@ async fn process_queued_publication(
     let stream_id = publication.stream_id();
     let result = match publication {
         QueuedPublication::Fmp4 { mut part, .. } => {
+            let stream_epoch = (stream_id, part.source_epoch.unwrap_or(0));
+            let next = canonical_sequences.entry(stream_epoch).or_insert(0);
+            part.sequence = *next;
+            *next = next.saturating_add(1);
             if let Some(init) = part.init.as_ref() {
-                initializations.insert(stream_id, init.clone());
-            } else if force_initialization.contains(&stream_id) {
-                part.init = initializations.get(&stream_id).cloned();
+                initializations.insert(stream_epoch, init.clone());
+            } else if force_initialization.contains(&stream_epoch) {
+                part.init = initializations.get(&stream_epoch).cloned();
             }
             let stream_idx = part.stream_idx;
             let sequence = part.sequence;
@@ -2544,7 +2698,7 @@ async fn process_queued_publication(
             match inner.publish_fmp4_part(part).await {
                 Ok(()) => {
                     if carried_initialization {
-                        force_initialization.remove(&stream_id);
+                        force_initialization.remove(&stream_epoch);
                     }
                     telemetry.record_fmp4_part(
                         stream_id,
@@ -2556,7 +2710,7 @@ async fn process_queued_publication(
                     Ok(())
                 }
                 Err(error) => {
-                    force_initialization.insert(stream_id);
+                    force_initialization.insert(stream_epoch);
                     telemetry.record_fmp4_publish_error(
                         stream_id,
                         stream_idx,
@@ -2567,7 +2721,13 @@ async fn process_queued_publication(
                 }
             }
         }
-        QueuedPublication::Opaque { part, .. } => inner.publish_opaque_part(part).await,
+        QueuedPublication::Opaque { mut part, .. } => {
+            let stream_epoch = (stream_id, part.source_epoch.unwrap_or(0));
+            let next = canonical_sequences.entry(stream_epoch).or_insert(0);
+            part.sequence = *next;
+            *next = next.saturating_add(1);
+            inner.publish_opaque_part(part).await
+        }
     };
     publication_duration().record(started.elapsed());
     match result {
@@ -4701,8 +4861,21 @@ impl ContribStatusConfig {
         Ok(event.freeze())
     }
 
+    #[cfg(test)]
     fn prometheus_metrics(&self) -> Bytes {
-        Bytes::from(render_contrib_prometheus_metrics(&self.snapshot()))
+        Bytes::from(render_contrib_prometheus_metrics_with_socket_drops(
+            &self.snapshot(),
+            daw_media_udp_socket_drops(),
+        ))
+    }
+
+    async fn prometheus_metrics_async(&self) -> Bytes {
+        let snapshot = self.snapshot();
+        let daw_media_socket_drops = daw_media_udp_socket_drops_async().await;
+        Bytes::from(render_contrib_prometheus_metrics_with_socket_drops(
+            &snapshot,
+            daw_media_socket_drops,
+        ))
     }
 }
 
@@ -4726,11 +4899,13 @@ fn push_prometheus_metric_header(output: &mut String, name: &str, help: &str, me
     output.push('\n');
 }
 
-fn render_contrib_prometheus_metrics(snapshot: &ContribStatusSnapshot) -> String {
+fn render_contrib_prometheus_metrics_with_socket_drops(
+    snapshot: &ContribStatusSnapshot,
+    daw_media_socket_drops: Option<u64>,
+) -> String {
     let runtime = &snapshot.runtime;
     let mut output = String::with_capacity(8 * 1024);
     let audio_hls_worker = audio_epoch_hls_worker_stats();
-    let daw_media_socket_drops = daw_media_udp_socket_drops();
 
     for (name, help, metric_type, value) in [
         (
@@ -6842,7 +7017,7 @@ impl Router for ContribRouter {
                 ))
             }
             CONTRIB_METRICS_PATH => {
-                let mut metrics = self.status.prometheus_metrics().to_vec();
+                let mut metrics = self.status.prometheus_metrics_async().await.to_vec();
                 if let Some(gate) = &self.publish_ingress_gate {
                     metrics.extend_from_slice(gate.prometheus_metrics().as_bytes());
                 }
@@ -6968,11 +7143,15 @@ impl Router for ContribRouter {
                         break;
                     }
                     let frame = pending.split_to(framed_length);
-                    let datagram = &frame[4..];
-                    if !is_audio_transport_datagram(datagram) {
+                    if !is_audio_transport_datagram(&frame[4..]) {
                         return Ok(needletail_ingest_response(StatusCode::BAD_REQUEST));
                     }
-                    handoff_audio_epoch_hls_datagram(Some(audio_epoch_hls_tx), peer, datagram);
+                    let datagram = frame.freeze().slice(4..);
+                    handoff_audio_epoch_hls_datagram(
+                        Some(audio_epoch_hls_tx),
+                        peer,
+                        datagram.clone(),
+                    );
                     handoff_audio_epoch_mesh_datagram(Some(audio_epoch_mesh_tx), peer, datagram);
                     datagrams = datagrams.saturating_add(1);
                     payload_bytes = payload_bytes.saturating_add(length as u64);
@@ -9210,16 +9389,13 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(
-            relay
-                .encoder
-                .lock()
-                .await
-                .controller()
-                .policy()
-                .min_repair_symbols,
-            3
-        );
+        assert_eq!(relay.encoders.len(), PUBLICATION_WORKERS);
+        for encoder in &relay.encoders {
+            assert_eq!(
+                encoder.lock().await.controller().policy().min_repair_symbols,
+                3
+            );
+        }
 
         args.relay_min_repair_symbols = AdaptiveFecPolicy::default().max_repair_symbols + 1;
         let error = RelaySessionPublisher::new(&args, Arc::new(IngestTelemetry::default()))
@@ -10694,5 +10870,34 @@ mod tests {
         let _ = shutdown_tx.send(());
         task.await.unwrap().unwrap();
         mesh_task.await.unwrap();
+    }
+
+    #[test]
+    fn retire_idle_daw_media_decoders_evicts_stale_peers_and_keeps_active_ones() {
+        let now = Instant::now();
+        let stale = now
+            .checked_sub(DAW_MEDIA_DECODER_IDLE_TIMEOUT + Duration::from_secs(1))
+            .expect("instant supports idle timeout subtraction");
+        let stale_peer: SocketAddr = "127.0.0.1:42001".parse().unwrap();
+        let active_peer: SocketAddr = "127.0.0.1:42002".parse().unwrap();
+        let mut decoders = HashMap::from([
+            (
+                stale_peer,
+                DawMediaDecoderState {
+                    decoder: MediaFecDecoder::default(),
+                    last_seen: stale,
+                },
+            ),
+            (
+                active_peer,
+                DawMediaDecoderState {
+                    decoder: MediaFecDecoder::default(),
+                    last_seen: now,
+                },
+            ),
+        ]);
+        retire_idle_daw_media_decoders(&mut decoders, now);
+        assert!(!decoders.contains_key(&stale_peer));
+        assert!(decoders.contains_key(&active_peer));
     }
 }

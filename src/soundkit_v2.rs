@@ -17,6 +17,11 @@ use raptorq_fec_transport::MultichannelAudioTransportAdapter;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+const MAX_NORMALIZER_RECEIVERS: usize = 256;
+const NORMALIZER_RECEIVER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const NORMALIZER_IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SoundKitV2PacketMetadata {
@@ -45,6 +50,18 @@ pub struct SoundKitV2StreamRef<'a> {
 
 impl<'a> SoundKitV2StreamRef<'a> {
     pub fn parse(bytes: &'a [u8], require_crc32: bool) -> Result<Self, String> {
+        Self::parse_inner(bytes, true, require_crc32)
+    }
+
+    /// Parse packet framing without re-computing packet CRC32 values.
+    ///
+    /// Use only when the caller has already verified CRC32 at an earlier
+    /// boundary or is inspecting an unverified fallback stream.
+    pub fn parse_without_crc(bytes: &'a [u8]) -> Result<Self, String> {
+        Self::parse_inner(bytes, false, false)
+    }
+
+    fn parse_inner(bytes: &'a [u8], verify_crc32: bool, require_crc32: bool) -> Result<Self, String> {
         if bytes.is_empty() {
             return Err("SoundKit v2 stream is empty".to_string());
         }
@@ -82,20 +99,22 @@ impl<'a> SoundKitV2StreamRef<'a> {
                 )
             })?;
             let payload = &packet[header_size..];
-            match header.packet_crc32_value() {
-                Some(_) => {
-                    if !header.verify_packet_crc32(encoded_header, payload)? {
+            if verify_crc32 {
+                match header.packet_crc32_value() {
+                    Some(_) => {
+                        if !header.verify_packet_crc32(encoded_header, payload)? {
+                            return Err(format!(
+                                "SoundKit v2 packet CRC mismatch at byte {offset}"
+                            ));
+                        }
+                    }
+                    None if require_crc32 => {
                         return Err(format!(
-                            "SoundKit v2 packet CRC mismatch at byte {offset}"
+                            "SoundKit v2 packet at byte {offset} does not carry a CRC"
                         ));
                     }
+                    None => {}
                 }
-                None if require_crc32 => {
-                    return Err(format!(
-                        "SoundKit v2 packet at byte {offset} does not carry a CRC"
-                    ));
-                }
-                None => {}
             }
 
             total_frame_count = total_frame_count
@@ -143,9 +162,15 @@ pub fn frame_soundkit_v2_packet(
     Ok(Bytes::from(packet))
 }
 
+struct NormalizerReceiverState {
+    receiver: MultichannelAudioReceiver,
+    last_seen: Instant,
+}
+
 pub struct SoundKitV2EpochNormalizer {
     transport: MultichannelAudioTransportAdapter,
-    receivers: HashMap<SocketAddr, MultichannelAudioReceiver>,
+    receivers: HashMap<SocketAddr, NormalizerReceiverState>,
+    last_sweep: Instant,
     sender: MultichannelAudioSender,
 }
 
@@ -156,11 +181,21 @@ impl SoundKitV2EpochNormalizer {
         Self {
             transport,
             receivers: HashMap::new(),
+            last_sweep: Instant::now(),
             sender: MultichannelAudioSender::new(MultichannelAudioSessionConfig {
                 fec,
                 ..MultichannelAudioSessionConfig::default()
             }),
         }
+    }
+
+    pub fn retire_idle_receivers(&mut self, now: Instant) -> usize {
+        let before = self.receivers.len();
+        self.receivers.retain(|_, state| {
+            now.saturating_duration_since(state.last_seen) < NORMALIZER_RECEIVER_IDLE_TIMEOUT
+        });
+        self.last_sweep = now;
+        before.saturating_sub(self.receivers.len())
     }
 
     pub fn push_datagram(
@@ -172,12 +207,33 @@ impl SoundKitV2EpochNormalizer {
             .transport
             .payload(datagram)
             .map_err(|error| format!("invalid AEP1 transport datagram: {error}"))?;
-        let outcome = self
+        let now = Instant::now();
+        if now.saturating_duration_since(self.last_sweep) >= NORMALIZER_IDLE_SWEEP_INTERVAL {
+            self.retire_idle_receivers(now);
+        }
+        if !self.receivers.contains_key(&peer) && self.receivers.len() >= MAX_NORMALIZER_RECEIVERS {
+            self.retire_idle_receivers(now);
+            if self.receivers.len() >= MAX_NORMALIZER_RECEIVERS {
+                if let Some(oldest_peer) = self
+                    .receivers
+                    .iter()
+                    .min_by_key(|(_, state)| state.last_seen)
+                    .map(|(addr, _)| *addr)
+                {
+                    self.receivers.remove(&oldest_peer);
+                }
+            }
+        }
+        let state = self
             .receivers
             .entry(peer)
-            .or_insert_with(|| {
-                MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default())
-            })
+            .or_insert_with(|| NormalizerReceiverState {
+                receiver: MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default()),
+                last_seen: now,
+            });
+        state.last_seen = now;
+        let outcome = state
+            .receiver
             .push_datagram(payload)
             .map_err(|error| format!("cannot recover contributor AEP1 epoch: {error}"))?;
         let Some(epoch) = outcome.completed_epoch else {
@@ -241,10 +297,10 @@ fn canonicalize_group_payload(group: &DecodedMultichannelAudioGroup) -> Result<B
     Ok(group.payload.clone())
 }
 
-fn validate_soundkit_group(
-    group: &DecodedMultichannelAudioGroup,
+fn validate_soundkit_group<'a>(
+    group: &'a DecodedMultichannelAudioGroup,
     require_crc32: bool,
-) -> Result<EncodingFlag, String> {
+) -> Result<(EncodingFlag, SoundKitV2StreamRef<'a>), String> {
     let stream = SoundKitV2StreamRef::parse(&group.payload, require_crc32)?;
     if stream.total_frame_count != u64::from(group.frame_count) {
         return Err("SoundKit v2 frame counts do not add up to the AEP1 group".to_string());
@@ -279,38 +335,82 @@ fn validate_soundkit_group(
             .checked_add(u64::from(header.frame_count()))
             .ok_or_else(|| "SoundKit v2 PTS overflow".to_string())?;
     }
-    encoding.ok_or_else(|| "SoundKit v2 group contains no packets".to_string())
+    let encoding = encoding.ok_or_else(|| "SoundKit v2 group contains no packets".to_string())?;
+    Ok((encoding, stream))
+}
+
+#[derive(Debug, Clone)]
+pub struct SoundKitV2OpusPacket {
+    pub data: Bytes,
+    pub frame_count: u32,
+    pub id: u64,
+    pub encrypted: bool,
 }
 
 pub fn terminalize_soundkit_group(
-    mut group: DecodedMultichannelAudioGroup,
+    group: DecodedMultichannelAudioGroup,
 ) -> Result<DecodedMultichannelAudioGroup, String> {
+    terminalize_soundkit_group_with_opus(group, false).map(|(group, _)| group)
+}
+
+pub fn terminalize_soundkit_group_with_opus(
+    mut group: DecodedMultichannelAudioGroup,
+    extract_opus_packets: bool,
+) -> Result<(DecodedMultichannelAudioGroup, Option<Vec<SoundKitV2OpusPacket>>), String> {
     if group.payload_kind != AudioPayloadKind::SoundKitV2 {
         return Err("DAW HLS input requires canonical SoundKit v2 framing".to_string());
     }
-    let encoding = validate_soundkit_group(&group, true)?;
-    let stream = SoundKitV2StreamRef::parse(&group.payload, true)?;
-    group.payload_kind = match encoding {
-        EncodingFlag::Opus => AudioPayloadKind::Opus,
-        EncodingFlag::FLAC => AudioPayloadKind::Flac,
-        EncodingFlag::PCMSigned | EncodingFlag::PCMFloat => AudioPayloadKind::Pcm,
-        _ => return Err("unsupported SoundKit v2 terminal encoding".to_string()),
+    let (payload_kind, sample_format, new_payload, opus_packets) = {
+        let (encoding, stream) = validate_soundkit_group(&group, true)?;
+        let payload_kind = match encoding {
+            EncodingFlag::Opus => AudioPayloadKind::Opus,
+            EncodingFlag::FLAC => AudioPayloadKind::Flac,
+            EncodingFlag::PCMSigned | EncodingFlag::PCMFloat => AudioPayloadKind::Pcm,
+            _ => return Err("unsupported SoundKit v2 terminal encoding".to_string()),
+        };
+        let sample_format = match (encoding, stream.packets[0].header.bits_per_sample()) {
+            (EncodingFlag::PCMSigned, 16) => AudioSampleFormat::S16Le,
+            (EncodingFlag::PCMSigned, 24) => AudioSampleFormat::S24Le,
+            (EncodingFlag::PCMSigned, 32) => AudioSampleFormat::S32Le,
+            (EncodingFlag::PCMFloat, 32) => AudioSampleFormat::F32Le,
+            _ => AudioSampleFormat::Unspecified,
+        };
+        let new_payload = if encoding != EncodingFlag::Opus {
+            if stream.packets.len() == 1 {
+                Some(group.payload.slice_ref(stream.packets[0].payload))
+            } else {
+                let total_len: usize = stream.packets.iter().map(|p| p.payload.len()).sum();
+                let mut payload = Vec::with_capacity(total_len);
+                for packet in &stream.packets {
+                    payload.extend_from_slice(packet.payload);
+                }
+                Some(Bytes::from(payload))
+            }
+        } else {
+            None
+        };
+        let opus_packets = if encoding == EncodingFlag::Opus && extract_opus_packets {
+            let mut packets = Vec::with_capacity(stream.packets.len());
+            for packet in &stream.packets {
+                packets.push(SoundKitV2OpusPacket {
+                    data: group.payload.slice_ref(packet.payload),
+                    frame_count: packet.header.frame_count(),
+                    id: packet.header.id().unwrap_or(group.epoch_id),
+                    encrypted: packet.header.is_encrypted(),
+                });
+            }
+            Some(packets)
+        } else {
+            None
+        };
+        (payload_kind, sample_format, new_payload, opus_packets)
     };
-    group.sample_format = match (encoding, stream.packets[0].header.bits_per_sample()) {
-        (EncodingFlag::PCMSigned, 16) => AudioSampleFormat::S16Le,
-        (EncodingFlag::PCMSigned, 24) => AudioSampleFormat::S24Le,
-        (EncodingFlag::PCMSigned, 32) => AudioSampleFormat::S32Le,
-        (EncodingFlag::PCMFloat, 32) => AudioSampleFormat::F32Le,
-        _ => AudioSampleFormat::Unspecified,
-    };
-    if encoding != EncodingFlag::Opus {
-        let mut payload = Vec::new();
-        for packet in stream.packets {
-            payload.extend_from_slice(packet.payload);
-        }
-        group.payload = Bytes::from(payload);
+    group.payload_kind = payload_kind;
+    group.sample_format = sample_format;
+    if let Some(payload) = new_payload {
+        group.payload = payload;
     }
-    Ok(group)
+    Ok((group, opus_packets))
 }
 
 #[cfg(test)]
@@ -443,5 +543,53 @@ mod tests {
             rejection.as_deref(),
             Some("DAW mesh audio requires canonical SoundKit v2 framing")
         );
+    }
+
+    #[test]
+    fn normalizer_retires_idle_receivers_and_caps_active_peers() {
+        let mut normalizer = SoundKitV2EpochNormalizer::udp(1_200);
+        let now = Instant::now();
+        let stale = now
+            .checked_sub(NORMALIZER_RECEIVER_IDLE_TIMEOUT + Duration::from_secs(1))
+            .expect("instant supports idle timeout subtraction");
+        let stale_peer: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let fresh_peer: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        normalizer.receivers.insert(
+            stale_peer,
+            NormalizerReceiverState {
+                receiver: MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default()),
+                last_seen: stale,
+            },
+        );
+        normalizer.receivers.insert(
+            fresh_peer,
+            NormalizerReceiverState {
+                receiver: MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default()),
+                last_seen: now,
+            },
+        );
+
+        assert_eq!(normalizer.retire_idle_receivers(now), 1);
+        assert!(!normalizer.receivers.contains_key(&stale_peer));
+        assert!(normalizer.receivers.contains_key(&fresh_peer));
+
+        normalizer.receivers.clear();
+        for port in 0..MAX_NORMALIZER_RECEIVERS {
+            let peer = SocketAddr::from(([127, 0, 0, 1], 20_000 + port as u16));
+            normalizer.receivers.insert(
+                peer,
+                NormalizerReceiverState {
+                    receiver: MultichannelAudioReceiver::new(
+                        MultichannelAudioSessionConfig::default(),
+                    ),
+                    last_seen: now,
+                },
+            );
+        }
+        assert_eq!(normalizer.receivers.len(), MAX_NORMALIZER_RECEIVERS);
+        let extra_peer: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        // Send an AEP1-prefixed datagram (even invalid FEC payload) to exercise peer insertion cap.
+        let _ = normalizer.push_datagram(extra_peer, b"AEP1invalid");
+        assert!(normalizer.receivers.len() <= MAX_NORMALIZER_RECEIVERS);
     }
 }
