@@ -71,6 +71,7 @@ mod linux {
         XcoderEncoder, XcoderEncoderCodec, XcoderEncoderConfig, XcoderHardwareFrame,
         XcoderPixelFormat, XcoderScaler, XcoderScalerConfig,
     };
+    use tracing::warn;
 
     static QUADRA_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -250,12 +251,20 @@ mod linux {
                 active_mask.push(true);
             }
 
+            let frame_duration_90k = if source.frame_rate_millihertz > 0 {
+                (90_000_000u64 / u64::from(source.frame_rate_millihertz)).max(1)
+            } else {
+                3000
+            };
+
             Ok(Box::new(NetintQuadraSession {
                 decoder_input,
                 decoder,
                 encodings,
                 active_mask,
                 pending_video: VecDeque::new(),
+                last_timing: None,
+                frame_duration_90k,
             }))
         }
     }
@@ -272,19 +281,50 @@ mod linux {
         encodings: Vec<Option<QuadraEncoding>>,
         active_mask: Vec<bool>,
         pending_video: VecDeque<VideoFrameTiming>,
+        last_timing: Option<VideoFrameTiming>,
+        frame_duration_90k: u64,
     }
 
     impl NetintQuadraSession {
+        fn resolve_decoded_timing(&mut self, decoded_pts_raw: i64) -> VideoFrameTiming {
+            let matched = match u64::try_from(decoded_pts_raw) {
+                Ok(decoded_pts) => take_matching_timing(&mut self.pending_video, decoded_pts),
+                Err(_) => self.pending_video.pop_front(),
+            };
+            let timing = match matched {
+                Some(timing) => timing,
+                None => {
+                    let fallback_pts = u64::try_from(decoded_pts_raw).ok().unwrap_or_else(|| {
+                        self.last_timing
+                            .map(|prev| prev.pts.saturating_add(self.frame_duration_90k))
+                            .unwrap_or(0)
+                    });
+                    warn!(
+                        decoded_pts = decoded_pts_raw,
+                        fallback_pts,
+                        "Quadra decoder emitted an untracked frame; synthesizing timing from decoder PTS"
+                    );
+                    VideoFrameTiming {
+                        key: false,
+                        pts: fallback_pts,
+                        dts: fallback_pts,
+                        id: self
+                            .last_timing
+                            .map(|prev| prev.id.saturating_add(1))
+                            .unwrap_or(0),
+                    }
+                }
+            };
+            self.last_timing = Some(timing);
+            timing
+        }
+
         fn encode_decoded_frame(
             &mut self,
             hardware_frame: XcoderHardwareFrame,
             out: &mut Vec<EncodedRenditionFrame>,
         ) -> Result<(), String> {
-            let timing = match u64::try_from(hardware_frame.pts) {
-                Ok(decoded_pts) => take_matching_timing(&mut self.pending_video, decoded_pts),
-                Err(_) => self.pending_video.pop_front(),
-            }
-            .ok_or_else(|| "Quadra decoder produced an untracked frame".to_owned())?;
+            let timing = self.resolve_decoded_timing(hardware_frame.pts);
             for (rendition_index, maybe_encoding) in self.encodings.iter_mut().enumerate() {
                 let Some(encoding) = maybe_encoding else {
                     continue;
@@ -338,6 +378,10 @@ mod linux {
                 dts: timing.dts,
                 pts: timing.pts,
             })?;
+            const MAX_PENDING_VIDEO: usize = 64;
+            while self.pending_video.len() >= MAX_PENDING_VIDEO {
+                self.pending_video.pop_front();
+            }
             self.pending_video.push_back(timing);
 
             let mut decoded_count = 0u64;

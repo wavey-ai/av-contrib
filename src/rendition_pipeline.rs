@@ -802,13 +802,16 @@ pub async fn start_rendition_pipeline(
                         source_epoch,
                     } => {
                         if let Some((_, mut session)) = active_session.take() {
-                            flush_and_emit(
+                            if let Err(error) = flush_and_emit(
                                 session.as_mut(),
                                 &mut pending_audio,
                                 &mut last_emitted_video_pts,
                                 &event_tx,
                                 &worker_telemetry,
-                            )?;
+                            ) {
+                                warn!(error, "failed to flush previous rendition session on begin_session; continuing");
+                                worker_telemetry.record_error(error);
+                            }
                         }
                         pending_audio.clear();
                         last_emitted_video_pts.fill(None);
@@ -826,13 +829,16 @@ pub async fn start_rendition_pipeline(
                     PipelineCommand::FinishSession => {
                         worker_telemetry.set_state("flushing");
                         if let Some((_, mut session)) = active_session.take() {
-                            flush_and_emit(
+                            if let Err(error) = flush_and_emit(
                                 session.as_mut(),
                                 &mut pending_audio,
                                 &mut last_emitted_video_pts,
                                 &event_tx,
                                 &worker_telemetry,
-                            )?;
+                            ) {
+                                warn!(error, "failed to flush rendition session on finish_session; continuing");
+                                worker_telemetry.record_error(error);
+                            }
                         } else {
                             drain_all_audio(&mut pending_audio, &event_tx)?;
                         }
@@ -911,13 +917,16 @@ pub async fn start_rendition_pipeline(
                                         to_codec = desired_source.codec.as_str(),
                                         "reconfiguring video rendition session for live source change"
                                     );
-                                    flush_and_emit(
+                                    if let Err(error) = flush_and_emit(
                                         session.as_mut(),
                                         &mut pending_audio,
                                         &mut last_emitted_video_pts,
                                         &event_tx,
                                         &worker_telemetry,
-                                    )?;
+                                    ) {
+                                        warn!(error, "failed to flush rendition session during reconfiguration; resetting");
+                                        worker_telemetry.record_error(error);
+                                    }
                                     last_emitted_video_pts.fill(None);
                                     worker_telemetry
                                         .reconfigurations
@@ -934,11 +943,20 @@ pub async fn start_rendition_pipeline(
                                     );
                                     continue;
                                 }
-                                let session =
-                                    backend.open_session(desired_source, &active_targets)?;
-                                worker_telemetry
-                                    .record_session_open(desired_source, session.active_rendition_mask());
-                                active_session = Some((desired_source, session));
+                                match backend.open_session(desired_source, &active_targets) {
+                                    Ok(session) => {
+                                        worker_telemetry.record_session_open(
+                                            desired_source,
+                                            session.active_rendition_mask(),
+                                        );
+                                        active_session = Some((desired_source, session));
+                                    }
+                                    Err(error) => {
+                                        error!(error, "failed to open video rendition session; will retry on next frame");
+                                        worker_telemetry.record_error(error);
+                                        continue;
+                                    }
+                                }
                             }
 
                             let video_bytes = if source_codec == VideoCodec::H264
@@ -964,12 +982,25 @@ pub async fn start_rendition_pipeline(
                                 dts: access_unit.dts,
                                 id: access_unit.id,
                             };
-                            let (_, session) = active_session
-                                .as_mut()
-                                .expect("active session must be open");
-                            let active_mask = session.active_rendition_mask().to_vec();
-                            let (decoded_count, emitted) =
-                                session.push_video_frame(video_bytes, timing)?;
+                            let (active_mask, push_result) = {
+                                let (_, session) = active_session
+                                    .as_mut()
+                                    .expect("active session must be open");
+                                let active_mask = session.active_rendition_mask().to_vec();
+                                let res = session.push_video_frame(video_bytes, timing);
+                                (active_mask, res)
+                            };
+                            let (decoded_count, emitted) = match push_result {
+                                Ok(output) => output,
+                                Err(error) => {
+                                    error!(error, "video rendition session error; resetting session to recover on next keyframe");
+                                    worker_telemetry.record_error(error);
+                                    active_session = None;
+                                    pending_audio.clear();
+                                    last_emitted_video_pts.fill(None);
+                                    continue;
+                                }
+                            };
                             if decoded_count > 0 {
                                 worker_telemetry
                                     .decoded_frames
