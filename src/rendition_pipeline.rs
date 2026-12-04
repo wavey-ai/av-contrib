@@ -228,11 +228,19 @@ impl RenditionPipelineConfig {
                     rendition.stream_id
                 ));
             }
-            if !shapes.insert((rendition.width, rendition.height, rendition.codec)) {
+            if !shapes.insert((
+                rendition.width,
+                rendition.height,
+                rendition.average_bandwidth_bps,
+                rendition.peak_bandwidth_bps,
+                rendition.codec,
+            )) {
                 return Err(format!(
-                    "duplicate rendition {}x{} ({})",
+                    "duplicate rendition {}x{}@{}/{} ({})",
                     rendition.width,
                     rendition.height,
+                    rendition.average_bandwidth_bps,
+                    rendition.peak_bandwidth_bps,
                     rendition.codec.as_str()
                 ));
             }
@@ -1512,5 +1520,213 @@ mod tests {
             drained += 1;
         }
         assert_eq!(drained, 3); // 2 video + 1 aligned audio
+    }
+
+    #[tokio::test]
+    async fn ten_rendition_ladder_publishes_all_rungs_and_reconfigures_across_reconnects() {
+        const H264_SPS_720P: &[u8] = &[
+            0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xec, 0x05, 0xa8, 0x08, 0x08, 0x0a,
+            0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x65, 0x1e, 0x30, 0x65, 0x40,
+        ];
+        const H264_SPS_360P: &[u8] = &[
+            0x67, 0x42, 0xc0, 0x1e, 0xda, 0x02, 0x80, 0xbf, 0xe5, 0xc0, 0x5a, 0x80, 0x80, 0x80,
+            0xa0, 0x00, 0x00, 0x03, 0x00, 0x20, 0x00, 0x00, 0x06, 0x51, 0xe2, 0xc5, 0xd4,
+        ];
+        const H264_PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+        const H264_IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00];
+        const H264_NON_IDR: &[u8] = &[0x41, 0x9a, 0x22];
+
+        fn annex_b(nalus: &[&[u8]]) -> Bytes {
+            let mut buf = Vec::new();
+            for nalu in nalus {
+                buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                buf.extend_from_slice(nalu);
+            }
+            Bytes::from(buf)
+        }
+
+        // 1) All 10 rungs active on a 4K-configured source (auto_probe_source = false):
+        let ten_rungs: Vec<RenditionSpec> = [
+            "101:3840x2160:12000000:14000000",
+            "102:2560x1440:9000000:10500000",
+            "103:1920x1080:6000000:7200000",
+            "104:1600x900:4500000:5400000",
+            "105:1280x720:3200000:3800000",
+            "106:1024x576:2200000:2600000",
+            "107:960x540:1800000:2200000",
+            "108:854x480:1400000:1700000",
+            "109:640x360:900000:1100000",
+            "110:426x240:500000:650000",
+        ]
+        .into_iter()
+        .map(|s| s.parse().unwrap())
+        .collect();
+
+        let (playlists, _, _) = playlists::Playlists::new(playlists::Options::default());
+        let publisher = Arc::new(RecordingPublisher::new());
+        let config = RenditionPipelineConfig {
+            source_stream_id: 1,
+            backend: TranscodeBackendKind::Passthrough,
+            source_width: 3_840,
+            source_height: 2_160,
+            auto_probe_source: false,
+            frame_rate_millihertz: 30_000,
+            bit_depth: 8,
+            hardware_id: None,
+            multicore_joint_mode: false,
+            queue_capacity: 64,
+            derived_only: false,
+            ingest_protocols: vec!["srt", "rist"],
+            renditions: ten_rungs.clone(),
+        };
+        let targets: Vec<RenditionTarget> = ten_rungs
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| RenditionTarget {
+                spec: *spec,
+                stream_idx: i + 1,
+            })
+            .collect();
+
+        let started = start_rendition_pipeline(
+            config,
+            targets,
+            Arc::new(PassthroughBackend),
+            playlists,
+            publisher.clone(),
+            50,
+        )
+        .await
+        .unwrap();
+
+        // Simulate two consecutive ingest sessions (e.g. SRT followed by RIST reconnect).
+        for session_idx in 0u64..2 {
+            started
+                .sink
+                .begin_session(TimestampInput::Ticks90Khz, Some(10 + session_idx))
+                .await
+                .unwrap();
+            for frame in 0u64..6 {
+                let pts = frame * 3_000;
+                let data = if frame == 0 {
+                    annex_b(&[H264_SPS_720P, H264_PPS, H264_IDR])
+                } else {
+                    annex_b(&[H264_NON_IDR])
+                };
+                started
+                    .sink
+                    .push_access_unit(AccessUnit {
+                        key: frame == 0,
+                        pts,
+                        dts: pts,
+                        data,
+                        stream_type: PSI_STREAM_H264,
+                        id: session_idx * 100 + frame + 1,
+                    })
+                    .await
+                    .unwrap();
+            }
+            started.sink.finish().await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        let snap = started.telemetry.snapshot();
+        assert_eq!(snap.sessions_started, 2);
+        assert_eq!(snap.sessions_finished, 2);
+        assert_eq!(snap.decoded_frames, 12);
+        assert_eq!(snap.encoded_frames, 120); // 12 frames * 10 rungs
+        assert_eq!(snap.errors, 0);
+        assert_eq!(snap.renditions.len(), 10);
+        assert!(snap.renditions.iter().all(|r| r.active && r.encoded_frames == 12));
+
+        let published_streams: HashSet<u64> = publisher
+            .parts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|part| part.stream_id)
+            .collect();
+        for sid in 101u64..=110 {
+            assert!(
+                published_streams.contains(&sid),
+                "expected published fMP4 parts for rendition stream {sid}"
+            );
+        }
+
+        // 2) Auto-probe live resolution switch (720p -> 360p) skips upscaling rungs cleanly:
+        let (playlists2, _, _) = playlists::Playlists::new(playlists::Options::default());
+        let publisher2 = Arc::new(RecordingPublisher::new());
+        let probe_config = RenditionPipelineConfig {
+            source_stream_id: 1,
+            backend: TranscodeBackendKind::Passthrough,
+            source_width: 3_840,
+            source_height: 2_160,
+            auto_probe_source: true,
+            frame_rate_millihertz: 30_000,
+            bit_depth: 8,
+            hardware_id: None,
+            multicore_joint_mode: false,
+            queue_capacity: 64,
+            derived_only: false,
+            ingest_protocols: vec!["srt", "rist"],
+            renditions: ten_rungs.clone(),
+        };
+        let targets2: Vec<RenditionTarget> = ten_rungs
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| RenditionTarget {
+                spec: *spec,
+                stream_idx: i + 1,
+            })
+            .collect();
+        let probed = start_rendition_pipeline(
+            probe_config,
+            targets2,
+            Arc::new(PassthroughBackend),
+            playlists2,
+            publisher2,
+            50,
+        )
+        .await
+        .unwrap();
+        probed
+            .sink
+            .begin_session(TimestampInput::Ticks90Khz, Some(1))
+            .await
+            .unwrap();
+        probed
+            .sink
+            .push_access_unit(AccessUnit {
+                key: true,
+                pts: 0,
+                dts: 0,
+                data: annex_b(&[H264_SPS_720P, H264_PPS, H264_IDR]),
+                stream_type: PSI_STREAM_H264,
+                id: 1,
+            })
+            .await
+            .unwrap();
+        probed
+            .sink
+            .push_access_unit(AccessUnit {
+                key: true,
+                pts: 3_000,
+                dts: 3_000,
+                data: annex_b(&[H264_SPS_360P, H264_PPS, H264_IDR]),
+                stream_type: PSI_STREAM_H264,
+                id: 2,
+            })
+            .await
+            .unwrap();
+        probed.sink.finish().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let snap2 = probed.telemetry.snapshot();
+        assert_eq!(snap2.source_width, 640);
+        assert_eq!(snap2.source_height, 360);
+        assert_eq!(snap2.reconfigurations, 1);
+        assert_eq!(snap2.errors, 0);
+        // 720p frame emitted 6 rungs (105..=110); 360p frame emitted 2 rungs (109, 110) => 8 encoded frames.
+        assert_eq!(snap2.encoded_frames, 8);
     }
 }
