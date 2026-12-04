@@ -593,11 +593,17 @@ impl TranscoderTelemetry {
 
 enum PipelineCommand {
     BeginSession {
+        session_token: u64,
         timestamp_input: TimestampInput,
         source_epoch: Option<u64>,
     },
-    AccessUnit(AccessUnit),
-    FinishSession,
+    AccessUnit {
+        session_token: Option<u64>,
+        access_unit: AccessUnit,
+    },
+    FinishSession {
+        session_token: Option<u64>,
+    },
 }
 
 enum RenditionEvent {
@@ -615,6 +621,18 @@ enum RenditionEvent {
 
 struct PipelineAccessUnitSink {
     input: mpsc::Sender<PipelineCommand>,
+    next_session_token: AtomicU64,
+    current_session_token: AtomicU64,
+}
+
+impl PipelineAccessUnitSink {
+    fn new(input: mpsc::Sender<PipelineCommand>) -> Self {
+        Self {
+            input,
+            next_session_token: AtomicU64::new(1),
+            current_session_token: AtomicU64::new(0),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -624,25 +642,74 @@ impl AccessUnitSink for PipelineAccessUnitSink {
         timestamp_input: TimestampInput,
         source_epoch: Option<u64>,
     ) -> Result<(), String> {
+        self.begin_session_with_token(timestamp_input, source_epoch)
+            .await
+            .map(|_| ())
+    }
+
+    async fn begin_session_with_token(
+        &self,
+        timestamp_input: TimestampInput,
+        source_epoch: Option<u64>,
+    ) -> Result<u64, String> {
+        let session_token = self.next_session_token.fetch_add(1, Ordering::AcqRel);
+        self.current_session_token
+            .store(session_token, Ordering::Release);
         self.input
             .send(PipelineCommand::BeginSession {
+                session_token,
                 timestamp_input,
                 source_epoch,
+            })
+            .await
+            .map_err(|_| "rendition pipeline worker stopped".to_owned())?;
+        Ok(session_token)
+    }
+
+    async fn push_access_unit(&self, access_unit: AccessUnit) -> Result<(), String> {
+        self.input
+            .send(PipelineCommand::AccessUnit {
+                session_token: None,
+                access_unit,
             })
             .await
             .map_err(|_| "rendition pipeline worker stopped".to_owned())
     }
 
-    async fn push_access_unit(&self, access_unit: AccessUnit) -> Result<(), String> {
+    async fn push_access_unit_for_session(
+        &self,
+        session_token: u64,
+        access_unit: AccessUnit,
+    ) -> Result<(), String> {
+        if self.current_session_token.load(Ordering::Acquire) != session_token {
+            return Ok(());
+        }
         self.input
-            .send(PipelineCommand::AccessUnit(access_unit))
+            .send(PipelineCommand::AccessUnit {
+                session_token: Some(session_token),
+                access_unit,
+            })
             .await
             .map_err(|_| "rendition pipeline worker stopped".to_owned())
     }
 
     async fn finish(&self) -> Result<(), String> {
         self.input
-            .send(PipelineCommand::FinishSession)
+            .send(PipelineCommand::FinishSession {
+                session_token: None,
+            })
+            .await
+            .map_err(|_| "rendition pipeline worker stopped".to_owned())
+    }
+
+    async fn finish_session(&self, session_token: u64) -> Result<(), String> {
+        if self.current_session_token.load(Ordering::Acquire) != session_token {
+            return Ok(());
+        }
+        self.input
+            .send(PipelineCommand::FinishSession {
+                session_token: Some(session_token),
+            })
             .await
             .map_err(|_| "rendition pipeline worker stopped".to_owned())
     }
@@ -791,6 +858,7 @@ pub async fn start_rendition_pipeline(
 
             let mut active_session: Option<(SourceVideoFormat, Box<dyn VideoTranscoderSession>)> =
                 None;
+            let mut active_session_token: Option<u64> = None;
             let mut pending_audio: VecDeque<AccessUnit> = VecDeque::new();
             let mut last_emitted_video_pts: Vec<Option<u64>> =
                 vec![None; worker_config.renditions.len()];
@@ -798,6 +866,7 @@ pub async fn start_rendition_pipeline(
             while let Some(command) = input_rx.blocking_recv() {
                 match command {
                     PipelineCommand::BeginSession {
+                        session_token,
                         timestamp_input,
                         source_epoch,
                     } => {
@@ -813,6 +882,7 @@ pub async fn start_rendition_pipeline(
                                 worker_telemetry.record_error(error);
                             }
                         }
+                        active_session_token = Some(session_token);
                         pending_audio.clear();
                         last_emitted_video_pts.fill(None);
                         worker_telemetry
@@ -826,7 +896,13 @@ pub async fn start_rendition_pipeline(
                             })
                             .map_err(|_| "rendition packaging stopped".to_owned())?;
                     }
-                    PipelineCommand::FinishSession => {
+                    PipelineCommand::FinishSession { session_token } => {
+                        if let (Some(expected), Some(active)) = (session_token, active_session_token) {
+                            if expected != active {
+                                continue;
+                            }
+                        }
+                        active_session_token = None;
                         worker_telemetry.set_state("flushing");
                         if let Some((_, mut session)) = active_session.take() {
                             if let Err(error) = flush_and_emit(
@@ -851,7 +927,15 @@ pub async fn start_rendition_pipeline(
                             .blocking_send(RenditionEvent::FinishSession)
                             .map_err(|_| "rendition packaging stopped".to_owned())?;
                     }
-                    PipelineCommand::AccessUnit(access_unit) => {
+                    PipelineCommand::AccessUnit {
+                        session_token,
+                        access_unit,
+                    } => {
+                        if let (Some(expected), Some(active)) = (session_token, active_session_token) {
+                            if expected != active {
+                                continue;
+                            }
+                        }
                         if let Some(source_codec) =
                             VideoCodec::from_psi_stream_type(access_unit.stream_type)
                         {
@@ -1054,7 +1138,7 @@ pub async fn start_rendition_pipeline(
         .map_err(|_| "rendition pipeline worker exited during startup".to_owned())??;
 
     Ok(StartedRenditionPipeline {
-        sink: Arc::new(PipelineAccessUnitSink { input: input_tx }),
+        sink: Arc::new(PipelineAccessUnitSink::new(input_tx)),
         telemetry,
     })
 }
@@ -1759,5 +1843,111 @@ mod tests {
         assert_eq!(snap2.errors, 0);
         // 720p frame emitted 6 rungs (105..=110); 360p frame emitted 2 rungs (109, 110) => 8 encoded frames.
         assert_eq!(snap2.encoded_frames, 8);
+    }
+
+    #[tokio::test]
+    async fn stale_session_finish_and_media_never_interrupt_newer_session() {
+        const H264_SPS_720P: &[u8] = &[
+            0x67, 0x42, 0xc0, 0x1f, 0xda, 0x01, 0x40, 0x16, 0xec, 0x05, 0xa8, 0x08, 0x08, 0x0a,
+            0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x00, 0x03, 0x00, 0x65, 0x1e, 0x30, 0x63, 0x2c,
+        ];
+        const H264_PPS: &[u8] = &[0x68, 0xce, 0x3c, 0x80];
+        const H264_IDR: &[u8] = &[0x65, 0x88, 0x84, 0x00];
+        let mut frame = Vec::new();
+        for nalu in [H264_SPS_720P, H264_PPS, H264_IDR] {
+            frame.extend_from_slice(&[0, 0, 0, 1]);
+            frame.extend_from_slice(nalu);
+        }
+        let frame_bytes = Bytes::from(frame);
+
+        let (playlists, _, _) = playlists::Playlists::new(playlists::Options::default());
+        let publisher = Arc::new(RecordingPublisher::new());
+        let spec: RenditionSpec = "101:1280x720:3000000:3600000".parse().unwrap();
+        let config = RenditionPipelineConfig {
+            source_stream_id: 1,
+            backend: TranscodeBackendKind::Passthrough,
+            source_width: 1280,
+            source_height: 720,
+            auto_probe_source: false,
+            frame_rate_millihertz: 30_000,
+            bit_depth: 8,
+            hardware_id: None,
+            multicore_joint_mode: false,
+            queue_capacity: 32,
+            derived_only: false,
+            ingest_protocols: vec!["rist", "srt"],
+            renditions: vec![spec],
+        };
+        let targets = vec![RenditionTarget { spec, stream_idx: 1 }];
+        let started = start_rendition_pipeline(
+            config,
+            targets,
+            Arc::new(PassthroughBackend),
+            playlists,
+            publisher,
+            50,
+        )
+        .await
+        .unwrap();
+
+        let old_token = started
+            .sink
+            .begin_session_with_token(TimestampInput::Ticks90Khz, Some(100))
+            .await
+            .unwrap();
+        let new_token = started
+            .sink
+            .begin_session_with_token(TimestampInput::Ticks90Khz, Some(200))
+            .await
+            .unwrap();
+        assert_ne!(old_token, new_token);
+
+        // Stale RIST/SRT session times out and tries to push trailing AU + finish AFTER new session started.
+        started
+            .sink
+            .push_access_unit_for_session(
+                old_token,
+                AccessUnit {
+                    key: true,
+                    pts: 0,
+                    dts: 0,
+                    data: frame_bytes.clone(),
+                    stream_type: PSI_STREAM_H264,
+                    id: 1,
+                },
+            )
+            .await
+            .unwrap();
+        started.sink.finish_session(old_token).await.unwrap();
+
+        // Active session continues undisturbed.
+        started
+            .sink
+            .push_access_unit_for_session(
+                new_token,
+                AccessUnit {
+                    key: true,
+                    pts: 3_000,
+                    dts: 3_000,
+                    data: frame_bytes,
+                    stream_type: PSI_STREAM_H264,
+                    id: 2,
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+
+        let snap = started.telemetry.snapshot();
+        assert_eq!(snap.state, "active");
+        assert_eq!(snap.sessions_started, 2);
+        assert_eq!(snap.sessions_finished, 0);
+        assert_eq!(snap.decoded_frames, 1);
+        assert_eq!(snap.encoded_frames, 1);
+        assert_eq!(snap.errors, 0);
+
+        started.sink.finish_session(new_token).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        assert_eq!(started.telemetry.snapshot().sessions_finished, 1);
     }
 }

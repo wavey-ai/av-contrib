@@ -212,10 +212,34 @@ pub trait AccessUnitSink: Send + Sync {
         Ok(())
     }
 
+    /// Start a tracked ingest session and return a monotonic session token that
+    /// prevents an older, expiring ingest session from flushing or polluting a
+    /// newer session on the same shared sink.
+    async fn begin_session_with_token(
+        &self,
+        timestamp_input: TimestampInput,
+        source_epoch: Option<u64>,
+    ) -> Result<u64, String> {
+        self.begin_session(timestamp_input, source_epoch).await?;
+        Ok(0)
+    }
+
     async fn push_access_unit(&self, access_unit: AccessUnit) -> Result<(), String>;
+
+    async fn push_access_unit_for_session(
+        &self,
+        _session_token: u64,
+        access_unit: AccessUnit,
+    ) -> Result<(), String> {
+        self.push_access_unit(access_unit).await
+    }
 
     async fn finish(&self) -> Result<(), String> {
         Ok(())
+    }
+
+    async fn finish_session(&self, _session_token: u64) -> Result<(), String> {
+        self.finish().await
     }
 }
 
@@ -251,6 +275,7 @@ pub struct TsFmp4Bridge {
     segmenter: Fmp4Segmenter,
     drained_access_units: Vec<AccessUnit>,
     access_unit_sink: Option<Arc<dyn AccessUnitSink>>,
+    sink_session_token: Option<u64>,
     publish_source: bool,
 }
 
@@ -382,6 +407,7 @@ impl TsFmp4Bridge {
             segmenter,
             drained_access_units: Vec::new(),
             access_unit_sink,
+            sink_session_token: None,
             publish_source,
         }
     }
@@ -410,6 +436,7 @@ impl TsFmp4Bridge {
         for access_unit in self.drained_access_units.drain(..) {
             Self::dispatch_access_unit_parts(
                 self.access_unit_sink.as_deref(),
+                self.sink_session_token,
                 self.publish_source,
                 &mut self.segmenter,
                 access_unit,
@@ -432,13 +459,18 @@ impl TsFmp4Bridge {
     }
 
     /// Notify any attached access-unit sink that a new ingest session began.
-    pub async fn begin_sink_session(&self, source_epoch: Option<u64>) {
+    pub async fn begin_sink_session(&mut self, source_epoch: Option<u64>) {
         if let Some(sink) = &self.access_unit_sink {
-            if let Err(error) = sink
-                .begin_session(TimestampInput::Ticks90Khz, source_epoch)
+            match sink
+                .begin_session_with_token(TimestampInput::Ticks90Khz, source_epoch)
                 .await
             {
-                error!(error, "access-unit processing sink failed to start session");
+                Ok(token) => {
+                    self.sink_session_token = (token != 0).then_some(token);
+                }
+                Err(error) => {
+                    error!(error, "access-unit processing sink failed to start session");
+                }
             }
         }
     }
@@ -450,6 +482,7 @@ impl TsFmp4Bridge {
         for access_unit in self.drained_access_units.drain(..) {
             Self::dispatch_access_unit_parts(
                 self.access_unit_sink.as_deref(),
+                self.sink_session_token,
                 self.publish_source,
                 &mut self.segmenter,
                 access_unit,
@@ -461,7 +494,11 @@ impl TsFmp4Bridge {
             self.segmenter.finish().await;
         }
         if let Some(sink) = &self.access_unit_sink {
-            if let Err(error) = sink.finish().await {
+            let result = match self.sink_session_token.take() {
+                Some(token) => sink.finish_session(token).await,
+                None => sink.finish().await,
+            };
+            if let Err(error) = result {
                 error!(error, "access-unit processing sink failed to finish");
             }
         }
@@ -471,6 +508,7 @@ impl TsFmp4Bridge {
     async fn dispatch_access_unit(&mut self, access_unit: AccessUnit, final_unit: bool) {
         Self::dispatch_access_unit_parts(
             self.access_unit_sink.as_deref(),
+            self.sink_session_token,
             self.publish_source,
             &mut self.segmenter,
             access_unit,
@@ -481,13 +519,20 @@ impl TsFmp4Bridge {
 
     async fn dispatch_access_unit_parts(
         access_unit_sink: Option<&dyn AccessUnitSink>,
+        sink_session_token: Option<u64>,
         publish_source: bool,
         segmenter: &mut Fmp4Segmenter,
         access_unit: AccessUnit,
         final_unit: bool,
     ) {
         if let Some(sink) = access_unit_sink {
-            let result = sink.push_access_unit(access_unit.clone()).await;
+            let result = match sink_session_token {
+                Some(token) => {
+                    sink.push_access_unit_for_session(token, access_unit.clone())
+                        .await
+                }
+                None => sink.push_access_unit(access_unit.clone()).await,
+            };
             if let Err(error) = result {
                 if final_unit {
                     error!(
