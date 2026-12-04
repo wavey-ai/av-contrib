@@ -210,10 +210,11 @@ dependencies = [
  "av-hls",
  "av-traits",
  "av-upload-response",
- "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa)",
+ "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=a565acfc7846b2665dfa111e1d47046397287ec7)",
  "base64",
  "bytes",
  "clap 4.6.3",
+ "dashmap",
  "ed25519-dalek",
  "form_urlencoded",
  "frame-header",
@@ -225,6 +226,7 @@ dependencies = [
  "media-capability",
  "media-object",
  "music-audio-session",
+ "needletail-edge-auth",
  "playlists 0.2.0",
  "raptorq",
  "raptorq-datagram-fec",
@@ -294,11 +296,11 @@ source = "git+https://github.com/wavey-ai/av-rs.git?rev=fe1342454a6aad796066fd18
 [[package]]
 name = "av-upload-response"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa#29220c03f833da52d5d5beb80774f0146e7803fa"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=a565acfc7846b2665dfa111e1d47046397287ec7#a565acfc7846b2665dfa111e1d47046397287ec7"
 dependencies = [
  "anyhow",
  "async-trait",
- "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa)",
+ "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=a565acfc7846b2665dfa111e1d47046397287ec7)",
  "base64",
  "bytes",
  "futures-util",
@@ -373,7 +375,7 @@ dependencies = [
 [[package]]
 name = "av-web-service"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa#29220c03f833da52d5d5beb80774f0146e7803fa"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=a565acfc7846b2665dfa111e1d47046397287ec7#a565acfc7846b2665dfa111e1d47046397287ec7"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -425,7 +427,7 @@ dependencies = [
 [[package]]
 name = "av-web-service-core"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa#29220c03f833da52d5d5beb80774f0146e7803fa"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=a565acfc7846b2665dfa111e1d47046397287ec7#a565acfc7846b2665dfa111e1d47046397287ec7"
 dependencies = [
  "bytes",
  "futures-core",
@@ -866,6 +868,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-utils"
+version = "0.8.23"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -935,6 +943,20 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "dashmap"
+version = "6.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e6361d5c062261c78a176addb82d4c821ae42bed6089de0e12603cd25de2059c"
+dependencies = [
+ "cfg-if",
+ "crossbeam-utils",
+ "hashbrown 0.14.5",
+ "lock_api",
+ "once_cell",
+ "parking_lot_core",
 ]
 
 [[package]]
@@ -1519,6 +1541,12 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e5274423e17b7c9fc20b6e7e208532f9b19825d82dfd615708b70edd83df41f1"
+
+[[package]]
+name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
@@ -1874,7 +1902,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d466e9454f08e4a911e14806c24e16fba1b4c121d1ea474396f396069cf949d9"
 dependencies = [
  "equivalent",
- "hashbrown",
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -2215,6 +2243,24 @@ checksum = "56fa4f8445b41cfc54adc54860992c5561489f1e07ede7c4cb1591d60dcd232c"
 dependencies = [
  "bytes",
  "raptorq-datagram-fec",
+]
+
+[[package]]
+name = "needletail-edge-auth"
+version = "0.1.0"
+source = "git+https://github.com/wavey-ai/needletail.git?rev=debeb9c1ad8933c733840210172c0a7a936cb5db#debeb9c1ad8933c733840210172c0a7a936cb5db"
+dependencies = [
+ "arc-swap",
+ "base64",
+ "dashmap",
+ "hmac 0.12.1",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

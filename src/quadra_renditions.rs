@@ -1,60 +1,8 @@
-use std::collections::HashSet;
-use std::str::FromStr;
+use crate::rendition_pipeline::{RenditionPipelineConfig, TranscodeBackendKind};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct QuadraRenditionSpec {
-    pub stream_id: u64,
-    pub width: u16,
-    pub height: u16,
-    pub average_bandwidth_bps: u32,
-    pub peak_bandwidth_bps: u32,
-}
-
-impl QuadraRenditionSpec {
-    pub fn hls_rendition_argument(
-        self,
-        master_stream_id: u64,
-        frame_rate_millihertz: u32,
-    ) -> String {
-        format!(
-            "{master_stream_id}:{}:{}:{}:{}x{}:{frame_rate_millihertz}",
-            self.stream_id,
-            self.peak_bandwidth_bps,
-            self.average_bandwidth_bps,
-            self.width,
-            self.height,
-        )
-    }
-}
-
-impl FromStr for QuadraRenditionSpec {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let fields = value.split(':').collect::<Vec<_>>();
-        if fields.len() != 4 {
-            return Err(
-                "expected STREAM_ID:WIDTHxHEIGHT:AVERAGE_BANDWIDTH:PEAK_BANDWIDTH".to_owned(),
-            );
-        }
-        let stream_id = parse_positive_u64(fields[0], "stream ID")?;
-        let (width, height) = fields[1]
-            .split_once('x')
-            .ok_or_else(|| "Quadra rendition resolution must be WIDTHxHEIGHT".to_owned())?;
-        let average_bandwidth_bps = parse_positive_u32(fields[2], "average bandwidth")?;
-        let peak_bandwidth_bps = parse_positive_u32(fields[3], "peak bandwidth")?;
-        if average_bandwidth_bps > peak_bandwidth_bps {
-            return Err("average bandwidth cannot exceed peak bandwidth".to_owned());
-        }
-        Ok(Self {
-            stream_id,
-            width: parse_positive_u16(width, "width")?,
-            height: parse_positive_u16(height, "height")?,
-            average_bandwidth_bps,
-            peak_bandwidth_bps,
-        })
-    }
-}
+pub use crate::rendition_pipeline::{
+    RenditionSpec as QuadraRenditionSpec, RenditionTarget as QuadraRenditionTarget, VideoCodec,
+};
 
 #[derive(Debug, Clone)]
 pub struct QuadraRenditionConfig {
@@ -69,152 +17,393 @@ pub struct QuadraRenditionConfig {
 
 impl QuadraRenditionConfig {
     pub fn validate(&self) -> Result<(), String> {
-        if self.source_stream_id == 0 {
-            return Err("Quadra source stream ID must be positive".to_owned());
-        }
-        if self.source_width == 0 || self.source_height == 0 {
-            return Err("Quadra source dimensions must be positive".to_owned());
-        }
-        if self.source_width % 2 != 0 || self.source_height % 2 != 0 {
-            return Err("Quadra source dimensions must be even".to_owned());
-        }
-        if self.frame_rate_millihertz == 0 {
-            return Err("Quadra frame rate must be positive".to_owned());
-        }
-        if self.queue_capacity == 0 {
-            return Err("Quadra access-unit queue capacity must be positive".to_owned());
-        }
-        if self.renditions.is_empty() {
-            return Err("at least one Quadra rendition is required".to_owned());
-        }
-
-        let mut stream_ids = HashSet::with_capacity(self.renditions.len());
-        let mut resolutions = HashSet::with_capacity(self.renditions.len());
-        for rendition in &self.renditions {
-            if rendition.stream_id == self.source_stream_id {
-                return Err(format!(
-                    "Quadra rendition stream {} conflicts with the source stream",
-                    rendition.stream_id
-                ));
-            }
-            if !stream_ids.insert(rendition.stream_id) {
-                return Err(format!(
-                    "duplicate Quadra rendition stream {}",
-                    rendition.stream_id
-                ));
-            }
-            if !resolutions.insert((rendition.width, rendition.height)) {
-                return Err(format!(
-                    "duplicate Quadra rendition resolution {}x{}",
-                    rendition.width, rendition.height
-                ));
-            }
-            if rendition.width % 2 != 0 || rendition.height % 2 != 0 {
-                return Err(format!(
-                    "Quadra rendition {} dimensions must be even",
-                    rendition.stream_id
-                ));
-            }
-            if rendition.width > self.source_width || rendition.height > self.source_height {
-                return Err(format!(
-                    "Quadra rendition {} cannot upscale beyond source {}x{}",
-                    rendition.stream_id, self.source_width, self.source_height
-                ));
-            }
-        }
-        Ok(())
+        self.to_pipeline_config(false, false, false, Vec::new())
+            .validate()
     }
 
     pub fn frame_rate(&self) -> f64 {
         f64::from(self.frame_rate_millihertz) / 1_000.0
     }
-}
 
-fn parse_positive_u64(value: &str, label: &str) -> Result<u64, String> {
-    value
-        .parse::<u64>()
-        .map_err(|error| format!("invalid Quadra rendition {label} {value}: {error}"))
-        .and_then(|parsed| {
-            (parsed > 0)
-                .then_some(parsed)
-                .ok_or_else(|| format!("Quadra rendition {label} must be positive"))
-        })
-}
-
-fn parse_positive_u32(value: &str, label: &str) -> Result<u32, String> {
-    value
-        .parse::<u32>()
-        .map_err(|error| format!("invalid Quadra rendition {label} {value}: {error}"))
-        .and_then(|parsed| {
-            (parsed > 0)
-                .then_some(parsed)
-                .ok_or_else(|| format!("Quadra rendition {label} must be positive"))
-        })
-}
-
-fn parse_positive_u16(value: &str, label: &str) -> Result<u16, String> {
-    value
-        .parse::<u16>()
-        .map_err(|error| format!("invalid Quadra rendition {label} {value}: {error}"))
-        .and_then(|parsed| {
-            (parsed > 0)
-                .then_some(parsed)
-                .ok_or_else(|| format!("Quadra rendition {label} must be positive"))
-        })
+    pub fn to_pipeline_config(
+        &self,
+        auto_probe_source: bool,
+        multicore_joint_mode: bool,
+        derived_only: bool,
+        ingest_protocols: Vec<&'static str>,
+    ) -> RenditionPipelineConfig {
+        RenditionPipelineConfig {
+            source_stream_id: self.source_stream_id,
+            backend: TranscodeBackendKind::NetintQuadra,
+            source_width: self.source_width,
+            source_height: self.source_height,
+            auto_probe_source,
+            frame_rate_millihertz: self.frame_rate_millihertz,
+            bit_depth: 8,
+            hardware_id: self.hardware_id,
+            multicore_joint_mode,
+            queue_capacity: self.queue_capacity,
+            derived_only,
+            ingest_protocols,
+            renditions: self.renditions.clone(),
+        }
+    }
 }
 
 #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
 mod linux {
-    use super::{QuadraRenditionConfig, QuadraRenditionSpec};
-    use crate::fmp4_bridge::{AccessUnitSink, Fmp4PartPublisher, Fmp4Segmenter, TimestampInput};
-    use access_unit::{AccessUnit, PSI_STREAM_H264};
+    use super::{QuadraRenditionConfig, QuadraRenditionTarget};
+    use crate::fmp4_bridge::{AccessUnitSink, Fmp4PartPublisher};
+    use crate::rendition_pipeline::{
+        start_rendition_pipeline, take_matching_timing, EncodedRenditionFrame, RenditionSpec,
+        SourceVideoFormat, TranscodeBackendKind, VideoCodec, VideoFrameTiming,
+        VideoTranscoderBackend, VideoTranscoderSession,
+    };
+    use access_unit::AccessUnit;
     use av_traits::EncodedFrameType;
     use bytes::Bytes;
     use playlists::Playlists;
     use std::collections::VecDeque;
     use std::convert::Infallible;
-    use std::sync::Arc;
-    use tokio::sync::{mpsc, oneshot};
-    use tracing::{error, info, warn};
+    use std::sync::{Arc, Mutex, OnceLock};
     use xcoder_quadra::{
         init, XcoderDecoder, XcoderDecoderCodec, XcoderDecoderConfig, XcoderDecoderInputFrame,
         XcoderEncoder, XcoderEncoderCodec, XcoderEncoderConfig, XcoderHardwareFrame,
         XcoderPixelFormat, XcoderScaler, XcoderScalerConfig,
     };
 
-    #[derive(Debug, Clone, Copy)]
-    pub struct QuadraRenditionTarget {
-        pub spec: QuadraRenditionSpec,
-        pub stream_idx: usize,
+    static QUADRA_INIT: OnceLock<Result<(), String>> = OnceLock::new();
+
+    /// Bounded, non-blocking input queue for [`XcoderDecoder`].
+    ///
+    /// `XcoderDecoder::try_read_decoded_frame` pulls one item from its input
+    /// iterator whenever its internal packet slot is empty, and triggers a
+    /// permanent `ni_device_session_flush` as soon as the iterator yields
+    /// `None`. Using an explicit shared `VecDeque` lets the session inspect
+    /// whether input frames remain queued without ever blocking on an empty
+    /// channel or triggering a premature EOS flush.
+    #[derive(Default)]
+    struct DecoderInputQueue {
+        frames: VecDeque<XcoderDecoderInputFrame>,
+        closed: bool,
     }
 
-    #[derive(Clone)]
-    struct FrameTiming {
-        key: bool,
-        pts: u64,
-        dts: u64,
-        id: u64,
+    #[derive(Clone, Default)]
+    struct SharedDecoderInput {
+        inner: Arc<Mutex<DecoderInputQueue>>,
     }
 
-    enum RenditionEvent {
-        Video {
-            rendition_index: usize,
-            access_unit: AccessUnit,
-        },
-        Audio(AccessUnit),
+    impl SharedDecoderInput {
+        fn push(&self, frame: XcoderDecoderInputFrame) -> Result<(), String> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| "Quadra decoder input mutex poisoned".to_owned())?;
+            if guard.closed {
+                return Err("Quadra decoder input already closed".to_owned());
+            }
+            guard.frames.push_back(frame);
+            Ok(())
+        }
+
+        fn pending_len(&self) -> usize {
+            self.inner
+                .lock()
+                .map(|guard| guard.frames.len())
+                .unwrap_or(0)
+        }
+
+        fn close(&self) {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.closed = true;
+            }
+        }
     }
 
-    struct QuadraAccessUnitSink {
-        input: mpsc::Sender<AccessUnit>,
+    impl Iterator for SharedDecoderInput {
+        type Item = Result<XcoderDecoderInputFrame, Infallible>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let mut guard = self.inner.lock().ok()?;
+            if let Some(frame) = guard.frames.pop_front() {
+                return Some(Ok(frame));
+            }
+            // Only return None when explicitly closed for EOS flush.
+            None
+        }
     }
 
-    #[async_trait::async_trait]
-    impl AccessUnitSink for QuadraAccessUnitSink {
-        async fn push_access_unit(&self, access_unit: AccessUnit) -> Result<(), String> {
-            self.input
-                .send(access_unit)
-                .await
-                .map_err(|_| "Quadra rendition worker stopped".to_owned())
+    /// NETINT Quadra VPU backend implementing the generic [`VideoTranscoderBackend`].
+    pub struct NetintQuadraBackend {
+        hardware_id: Option<i32>,
+        multicore_joint_mode: bool,
+    }
+
+    impl NetintQuadraBackend {
+        pub fn new(hardware_id: Option<i32>, multicore_joint_mode: bool) -> Self {
+            Self {
+                hardware_id,
+                multicore_joint_mode,
+            }
+        }
+    }
+
+    impl VideoTranscoderBackend for NetintQuadraBackend {
+        fn kind(&self) -> TranscodeBackendKind {
+            TranscodeBackendKind::NetintQuadra
+        }
+
+        fn initialize(&self) -> Result<(), String> {
+            QUADRA_INIT
+                .get_or_init(|| {
+                    init(true, 30).map_err(|error| format!("failed to initialize Quadra: {error}"))
+                })
+                .clone()
+        }
+
+        fn requires_annex_b(&self) -> bool {
+            true
+        }
+
+        fn open_session(
+            &self,
+            source: SourceVideoFormat,
+            active_targets: &[Option<RenditionSpec>],
+        ) -> Result<Box<dyn VideoTranscoderSession>, String> {
+            let decoder_input = SharedDecoderInput::default();
+            let decoder_codec = match source.codec {
+                VideoCodec::H264 => XcoderDecoderCodec::H264,
+                VideoCodec::H265 => XcoderDecoderCodec::H265,
+            };
+            let decoder = XcoderDecoder::new(
+                XcoderDecoderConfig {
+                    width: i32::from(source.width),
+                    height: i32::from(source.height),
+                    bit_depth: source.bit_depth,
+                    fps: source.frame_rate(),
+                    codec: decoder_codec,
+                    hardware_id: self.hardware_id,
+                    multicore_joint_mode: self.multicore_joint_mode,
+                },
+                decoder_input.clone(),
+            )
+            .map_err(|error| format!("failed to open Quadra decoder: {error}"))?;
+
+            let pixel_format = if source.bit_depth == 10 {
+                XcoderPixelFormat::Yuv420Planar10BitLittleEndian
+            } else {
+                XcoderPixelFormat::Yuv420Planar
+            };
+
+            let mut encodings = Vec::with_capacity(active_targets.len());
+            let mut active_mask = Vec::with_capacity(active_targets.len());
+            for maybe_spec in active_targets {
+                let Some(spec) = maybe_spec else {
+                    encodings.push(None);
+                    active_mask.push(false);
+                    continue;
+                };
+                let scaler = XcoderScaler::new(XcoderScalerConfig {
+                    hardware: decoder.hardware(),
+                    width: i32::from(spec.width),
+                    height: i32::from(spec.height),
+                    bit_depth: source.bit_depth,
+                })
+                .map_err(|error| {
+                    format!(
+                        "failed to open Quadra scaler for stream {}: {error}",
+                        spec.stream_id
+                    )
+                })?;
+                let encoder_codec = match spec.codec {
+                    VideoCodec::H264 => XcoderEncoderCodec::H264 {
+                        profile: None,
+                        level_idc: None,
+                    },
+                    VideoCodec::H265 => XcoderEncoderCodec::H265 {
+                        profile: None,
+                        level_idc: None,
+                    },
+                };
+                let encoder = XcoderEncoder::new(XcoderEncoderConfig {
+                    width: spec.width,
+                    height: spec.height,
+                    fps: source.frame_rate(),
+                    bitrate: Some(spec.average_bandwidth_bps),
+                    codec: encoder_codec,
+                    pixel_format,
+                    bit_depth: source.bit_depth,
+                    hardware: Some(decoder.hardware()),
+                    multicore_joint_mode: self.multicore_joint_mode,
+                })
+                .map_err(|error| {
+                    format!(
+                        "failed to open Quadra encoder for stream {}: {error}",
+                        spec.stream_id
+                    )
+                })?;
+                encodings.push(Some(QuadraEncoding {
+                    spec: *spec,
+                    scaler,
+                    encoder,
+                }));
+                active_mask.push(true);
+            }
+
+            Ok(Box::new(NetintQuadraSession {
+                decoder_input,
+                decoder,
+                encodings,
+                active_mask,
+                pending_video: VecDeque::new(),
+            }))
+        }
+    }
+
+    struct QuadraEncoding {
+        spec: RenditionSpec,
+        scaler: XcoderScaler,
+        encoder: XcoderEncoder<VideoFrameTiming>,
+    }
+
+    struct NetintQuadraSession {
+        decoder_input: SharedDecoderInput,
+        decoder: XcoderDecoder<SharedDecoderInput, Infallible>,
+        encodings: Vec<Option<QuadraEncoding>>,
+        active_mask: Vec<bool>,
+        pending_video: VecDeque<VideoFrameTiming>,
+    }
+
+    impl NetintQuadraSession {
+        fn encode_decoded_frame(
+            &mut self,
+            hardware_frame: XcoderHardwareFrame,
+            out: &mut Vec<EncodedRenditionFrame>,
+        ) -> Result<(), String> {
+            let timing = match u64::try_from(hardware_frame.pts) {
+                Ok(decoded_pts) => take_matching_timing(&mut self.pending_video, decoded_pts),
+                Err(_) => self.pending_video.pop_front(),
+            }
+            .ok_or_else(|| "Quadra decoder produced an untracked frame".to_owned())?;
+            for (rendition_index, maybe_encoding) in self.encodings.iter_mut().enumerate() {
+                let Some(encoding) = maybe_encoding else {
+                    continue;
+                };
+                let scaled = encoding
+                    .scaler
+                    .scale(&hardware_frame)
+                    .map_err(|error| format!("Quadra scale failed: {error}"))?;
+                let frame_type = if timing.key {
+                    EncodedFrameType::Key
+                } else {
+                    EncodedFrameType::Auto
+                };
+                if let Some(output) = encoding
+                    .encoder
+                    .encode_hardware_frame_with_type(timing, scaled, frame_type)
+                    .map_err(|error| format!("Quadra encode failed: {error}"))?
+                {
+                    if let Some(encoded) = output.encoded_frame {
+                        let output_timing = output.raw_frame;
+                        out.push(EncodedRenditionFrame {
+                            rendition_index,
+                            access_unit: AccessUnit {
+                                key: encoded.is_keyframe,
+                                pts: output_timing.pts,
+                                dts: output_timing.dts,
+                                data: Bytes::from(encoded.data),
+                                stream_type: encoding.spec.codec.psi_stream_type(),
+                                id: output_timing.id,
+                            },
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl VideoTranscoderSession for NetintQuadraSession {
+        fn active_rendition_mask(&self) -> &[bool] {
+            &self.active_mask
+        }
+
+        fn push_video_frame(
+            &mut self,
+            data: Vec<u8>,
+            timing: VideoFrameTiming,
+        ) -> Result<(u64, Vec<EncodedRenditionFrame>), String> {
+            self.decoder_input.push(XcoderDecoderInputFrame {
+                data,
+                dts: timing.dts,
+                pts: timing.pts,
+            })?;
+            self.pending_video.push_back(timing);
+
+            let mut decoded_count = 0u64;
+            let mut out = Vec::new();
+            // Step the decoder while our newly queued frame has not yet been
+            // popped (for example if the VPU write ring was momentarily full).
+            // Never call `try_read_decoded_frame` once `pending_len() == 0` so
+            // `SharedDecoderInput::next()` never returns `None` prematurely.
+            const MAX_BACKPRESSURE_STEPS: usize = 32;
+            for _ in 0..MAX_BACKPRESSURE_STEPS {
+                if self.decoder_input.pending_len() == 0 {
+                    break;
+                }
+                if let Some(decoded) = self
+                    .decoder
+                    .try_read_decoded_frame()
+                    .map_err(|error| format!("Quadra decode failed: {error}"))?
+                {
+                    decoded_count = decoded_count.saturating_add(1);
+                    let hardware_frame: XcoderHardwareFrame = decoded.into();
+                    self.encode_decoded_frame(hardware_frame, &mut out)?;
+                }
+            }
+            Ok((decoded_count, out))
+        }
+
+        fn flush(&mut self) -> Result<Vec<EncodedRenditionFrame>, String> {
+            // Closing the queue lets SharedDecoderInput yield None once drained,
+            // triggering XcoderDecoder's ni_device_session_flush cleanly.
+            self.decoder_input.close();
+            let mut out = Vec::new();
+            while let Some(decoded) = self
+                .decoder
+                .read_decoded_frame()
+                .map_err(|error| format!("Quadra decoder flush failed: {error}"))?
+            {
+                let hardware_frame: XcoderHardwareFrame = decoded.into();
+                self.encode_decoded_frame(hardware_frame, &mut out)?;
+            }
+            for (rendition_index, maybe_encoding) in self.encodings.iter_mut().enumerate() {
+                let Some(encoding) = maybe_encoding else {
+                    continue;
+                };
+                while let Some(output) = encoding
+                    .encoder
+                    .flush()
+                    .map_err(|error| format!("Quadra encoder flush failed: {error}"))?
+                {
+                    if let Some(encoded) = output.encoded_frame {
+                        let output_timing = output.raw_frame;
+                        out.push(EncodedRenditionFrame {
+                            rendition_index,
+                            access_unit: AccessUnit {
+                                key: encoded.is_keyframe,
+                                pts: output_timing.pts,
+                                dts: output_timing.dts,
+                                data: Bytes::from(encoded.data),
+                                stream_type: encoding.spec.codec.psi_stream_type(),
+                                id: output_timing.id,
+                            },
+                        });
+                    }
+                }
+            }
+            self.pending_video.clear();
+            Ok(out)
         }
     }
 
@@ -225,235 +414,23 @@ mod linux {
         publisher: Arc<dyn Fmp4PartPublisher>,
         min_part_ms: u32,
     ) -> Result<Arc<dyn AccessUnitSink>, String> {
-        config.validate()?;
-        if targets.len() != config.renditions.len()
-            || targets
-                .iter()
-                .zip(&config.renditions)
-                .any(|(target, rendition)| target.spec != *rendition)
-        {
-            return Err("Quadra rendition targets do not match the validated ladder".to_owned());
-        }
-
-        let (input_tx, mut input_rx) = mpsc::channel::<AccessUnit>(config.queue_capacity);
-        let (event_tx, mut event_rx) = mpsc::channel(config.queue_capacity.saturating_mul(2));
-        let (ready_tx, ready_rx) = oneshot::channel();
-
-        let packaging_targets = targets.clone();
-        tokio::spawn(async move {
-            let mut segmenters = packaging_targets
-                .iter()
-                .map(|target| {
-                    Fmp4Segmenter::new_publish_only(
-                        target.spec.stream_id,
-                        target.stream_idx,
-                        playlists.clone(),
-                        TimestampInput::Ticks90Khz,
-                        min_part_ms,
-                        publisher.clone(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            while let Some(event) = event_rx.recv().await {
-                match event {
-                    RenditionEvent::Video {
-                        rendition_index,
-                        access_unit,
-                    } => {
-                        if let Some(segmenter) = segmenters.get_mut(rendition_index) {
-                            segmenter.push_access_unit(access_unit).await;
-                        }
-                    }
-                    RenditionEvent::Audio(access_unit) => {
-                        for segmenter in &mut segmenters {
-                            segmenter.push_access_unit(access_unit.clone()).await;
-                        }
-                    }
-                }
-            }
-            for segmenter in &mut segmenters {
-                segmenter.finish().await;
-            }
-        });
-
-        let hardware_config = config.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut ready_tx = Some(ready_tx);
-            let result = (|| -> Result<(), String> {
-                init(true, 30).map_err(|error| format!("failed to initialize Quadra: {error}"))?;
-                let (decoder_tx, decoder_rx) =
-                    std::sync::mpsc::channel::<Result<XcoderDecoderInputFrame, Infallible>>();
-                let mut decoder = XcoderDecoder::new(
-                    XcoderDecoderConfig {
-                        width: i32::from(hardware_config.source_width),
-                        height: i32::from(hardware_config.source_height),
-                        bit_depth: 8,
-                        fps: hardware_config.frame_rate(),
-                        codec: XcoderDecoderCodec::H264,
-                        hardware_id: hardware_config.hardware_id,
-                        multicore_joint_mode: false,
-                    },
-                    decoder_rx,
-                )
-                .map_err(|error| format!("failed to open Quadra decoder: {error}"))?;
-
-                struct Encoding {
-                    scaler: XcoderScaler,
-                    encoder: XcoderEncoder<FrameTiming>,
-                }
-
-                let mut encodings = targets
-                    .iter()
-                    .map(|target| {
-                        let scaler = XcoderScaler::new(XcoderScalerConfig {
-                            hardware: decoder.hardware(),
-                            width: i32::from(target.spec.width),
-                            height: i32::from(target.spec.height),
-                            bit_depth: 8,
-                        })
-                        .map_err(|error| {
-                            format!(
-                                "failed to open Quadra scaler for stream {}: {error}",
-                                target.spec.stream_id
-                            )
-                        })?;
-                        let encoder = XcoderEncoder::new(XcoderEncoderConfig {
-                            width: target.spec.width,
-                            height: target.spec.height,
-                            fps: hardware_config.frame_rate(),
-                            bitrate: Some(target.spec.average_bandwidth_bps),
-                            codec: XcoderEncoderCodec::H264 {
-                                profile: None,
-                                level_idc: None,
-                            },
-                            pixel_format: XcoderPixelFormat::Yuv420Planar,
-                            bit_depth: 8,
-                            hardware: Some(decoder.hardware()),
-                            multicore_joint_mode: false,
-                        })
-                        .map_err(|error| {
-                            format!(
-                                "failed to open Quadra encoder for stream {}: {error}",
-                                target.spec.stream_id
-                            )
-                        })?;
-                        Ok(Encoding { scaler, encoder })
-                    })
-                    .collect::<Result<Vec<_>, String>>()?;
-
-                let _ = ready_tx.take().expect("readiness sender").send(Ok(()));
-                info!(
-                    source_stream_id = hardware_config.source_stream_id,
-                    renditions = encodings.len(),
-                    "Quadra adaptive rendition pipeline ready"
-                );
-
-                let mut pending_video = VecDeque::new();
-                let mut pending_audio = VecDeque::new();
-                while let Some(access_unit) = input_rx.blocking_recv() {
-                    if access_unit.stream_type != PSI_STREAM_H264 {
-                        if pending_audio.len() >= hardware_config.queue_capacity {
-                            pending_audio.pop_front();
-                            warn!("Quadra audio alignment queue reached its bound");
-                        }
-                        pending_audio.push_back(access_unit);
-                        continue;
-                    }
-
-                    let timing = FrameTiming {
-                        key: access_unit.key,
-                        pts: access_unit.pts,
-                        dts: access_unit.dts,
-                        id: access_unit.id,
-                    };
-                    decoder_tx
-                        .send(Ok(XcoderDecoderInputFrame {
-                            data: access_unit.data.to_vec(),
-                            dts: access_unit.dts,
-                            pts: access_unit.pts,
-                        }))
-                        .map_err(|_| "Quadra decoder input closed".to_owned())?;
-                    pending_video.push_back(timing);
-
-                    let Some(decoded) = decoder
-                        .try_read_decoded_frame()
-                        .map_err(|error| format!("Quadra decode failed: {error}"))?
-                    else {
-                        continue;
-                    };
-                    let timing = pending_video
-                        .pop_front()
-                        .ok_or_else(|| "Quadra decoder produced an untracked frame".to_owned())?;
-                    let hardware_frame: XcoderHardwareFrame = decoded.into();
-                    let mut emitted_pts = Vec::with_capacity(encodings.len());
-                    for (rendition_index, encoding) in encodings.iter_mut().enumerate() {
-                        let scaled = encoding
-                            .scaler
-                            .scale(&hardware_frame)
-                            .map_err(|error| format!("Quadra scale failed: {error}"))?;
-                        let frame_type = if timing.key {
-                            EncodedFrameType::Key
-                        } else {
-                            EncodedFrameType::Auto
-                        };
-                        if let Some(output) = encoding
-                            .encoder
-                            .encode_hardware_frame_with_type(timing.clone(), scaled, frame_type)
-                            .map_err(|error| format!("Quadra encode failed: {error}"))?
-                        {
-                            if let Some(encoded) = output.encoded_frame {
-                                let output_timing = output.raw_frame;
-                                emitted_pts.push(output_timing.pts);
-                                event_tx
-                                    .blocking_send(RenditionEvent::Video {
-                                        rendition_index,
-                                        access_unit: AccessUnit {
-                                            key: encoded.is_keyframe,
-                                            pts: output_timing.pts,
-                                            dts: output_timing.dts,
-                                            data: Bytes::from(encoded.data),
-                                            stream_type: PSI_STREAM_H264,
-                                            id: output_timing.id,
-                                        },
-                                    })
-                                    .map_err(|_| "Quadra rendition packaging stopped".to_owned())?;
-                            }
-                        }
-                    }
-
-                    if emitted_pts.len() == encodings.len() {
-                        let audio_cutoff = emitted_pts.into_iter().min().unwrap_or(timing.pts);
-                        while pending_audio
-                            .front()
-                            .is_some_and(|audio| audio.pts <= audio_cutoff)
-                        {
-                            let audio = pending_audio.pop_front().expect("front was present");
-                            event_tx
-                                .blocking_send(RenditionEvent::Audio(audio))
-                                .map_err(|_| "Quadra rendition packaging stopped".to_owned())?;
-                        }
-                    }
-                }
-                Ok(())
-            })();
-
-            if let Err(error) = result {
-                if let Some(ready_tx) = ready_tx.take() {
-                    let _ = ready_tx.send(Err(error.clone()));
-                }
-                error!(error, "Quadra adaptive rendition pipeline stopped");
-            }
-        });
-
-        ready_rx
-            .await
-            .map_err(|_| "Quadra rendition worker exited during startup".to_owned())??;
-        Ok(Arc::new(QuadraAccessUnitSink { input: input_tx }))
+        let backend = Arc::new(NetintQuadraBackend::new(config.hardware_id, false));
+        let pipeline_config = config.to_pipeline_config(true, false, false, vec!["rist"]);
+        let started = start_rendition_pipeline(
+            pipeline_config,
+            targets,
+            backend,
+            playlists,
+            publisher,
+            min_part_ms,
+        )
+        .await?;
+        Ok(started.sink)
     }
 }
 
 #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
-pub use linux::{start_quadra_rendition_pipeline, QuadraRenditionTarget};
+pub use linux::{start_quadra_rendition_pipeline, NetintQuadraBackend};
 
 #[cfg(test)]
 mod tests {

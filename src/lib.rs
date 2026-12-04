@@ -1,6 +1,7 @@
 pub mod audio_epoch_hls;
 pub mod build;
 pub mod class_lanes;
+pub mod edge_auth_ingest;
 pub mod fixture_replay;
 pub mod fmp4_bridge;
 pub mod hls_stamp;
@@ -14,6 +15,7 @@ pub mod part_answers;
 pub mod pacing_journal;
 pub mod part_timing;
 pub mod quadra_renditions;
+pub mod rendition_pipeline;
 pub mod soundkit_v2;
 pub mod source_first;
 pub mod source_timing;
@@ -108,6 +110,7 @@ impl MediaAccessUnitParams {
                         params.flags = params.flags.with(MediaFrameFlags::END_OF_STREAM);
                     }
                 }
+                "t" | "token" => {}
                 "" => {}
                 other => {
                     return Err(format!(
