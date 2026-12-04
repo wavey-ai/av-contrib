@@ -219,6 +219,11 @@ the canonical delivery budget added to that immutable `Published` timestamp,
 and RelaySession carries the same expiry rounded up to Unix microseconds.
 `--wall-clock-estimated-error-ms` records the host's explicit estimated clock
 error in every timestamp. `/api/status` and `/metrics` expose that provenance.
+An opaque AEP1 audio part is the exception: it is named and timed from its
+source alone (number `pts / P`, `Packaged` and `Published` the source's
+instant on clock `source:aep1`, the deadline a budget on the stream's own
+timeline), so two contributors fed the same source publish the same bytes;
+see "Two contributors" below.
 Capture-capable ingest adapters populate the separate capture timestamp from
 source-provided timing.
 
@@ -227,6 +232,25 @@ Needletail verifies host synchronization and measures the maximum error. It
 configures the declared bound. It promotes synchronized or traceable provenance
 after it verifies the clock source. Deadline-hit and glass-to-glass comparisons
 use only hosts that pass that gate.
+
+Two contributors (the resilient mesh). Each flag is described in `--help`;
+this is where they belong:
+
+- Identity: no flag chooses how an opaque part is named. At start a
+  self-test digests what this build makes for fixed parts (`numbering`,
+  `envelope`, `wire`); the fingerprint's low 16 bits are in every opaque
+  part's object version. `--print-fingerprint` prints that identity as JSON
+  and exits without binding or reading anything; the deploy compares the two
+  contributors' with it.
+- Node: `--node-id` and `--region` name it in `GET /api/node`, and
+  `--version` prints `av-contrib 0.1.0 (<commit> <unix>)`.
+- Stop: SIGTERM or SIGINT stops ingest, drains the lanes for at most
+  `--shutdown-grace-ms` (500), sends each lane a last ledger and exits 0; a
+  second signal exits at once.
+- Stall instruments: `--stall-journal-capacity`, `--stall-tick-us`,
+  `--mlock off|rings`, `--prefault`, `--malloc-tune`.
+- Source: `aep1-48k-probe send --target A --target B` feeds both
+  contributors from one encoder.
 
 Useful endpoints:
 
@@ -242,6 +266,12 @@ Useful endpoints:
   LL-HLS timing, FEC settings, contributor listeners, and browser-safe stream
   ID strings. It also includes runtime counters, protocol sessions, publish
   errors, and current alerts.
+- `GET /api/node`: the node's build, process, readiness state (`starting`,
+  `standing_by`, `proving`, `ready`, `stopping`), identity, sources, streams
+  (with their window digests) and lanes, schema `needletail.node.v1`.
+- `GET /api/stalls?since_us=T`: the stall journal (NDJSON, the same lines as
+  av-mesh's). `GET /api/pacing?since_s=S`: each second of the DAW socket's
+  reads and of each AEP1 source session, kept 300 s.
 - `GET /api/status/events`: streams the same status snapshot once per second as
   Server-Sent Events using the named event `contrib`.
 - `GET /metrics`: exposes Prometheus text metrics for ingest, protocol sessions,
@@ -273,6 +303,175 @@ Useful endpoints:
   path under `--srt-stream-id` (default `6`).
 - `rtmp://<rtmp-bind>`: accepts RTMP/FLV access units and boxes them
   as fMP4 under `--rtmp-stream-id` (default `7`).
+  A stream key that is a number names the output stream: an encoder that
+  sends a ladder publishes `…/live/11`, `…/live/12` and so on, one rendition
+  each. Video streams that start within a second of each other number their
+  segments from the same instant.
+
+Each part is stamped with its place in the LL-HLS playlist: Media Sequence
+Number, part index, declared part target and declared target duration. The
+caches of the mesh render the playlist from the stamps.
+
+Parts are the smallest unit the source makes, by default. `--audio-part`
+is `epoch` (one AEP1 epoch per part, whatever its sample count: 120 samples
+of Opus are a 2.5 ms part, 48 samples of PCM a 1 ms part, 12 samples a
+0.25 ms part), `<N>samples` or `<N>us`; a FLAC part is never under 32
+samples. `--video-part` is `frame` (one access unit per part) or `<N>ms`.
+The old `--fmp4-part-ms` and `--fmp4-video-part-ms` remain as aliases of a
+duration; `--fmp4-part-ms` no longer sets the video part. Audio time is
+counted in samples, so a part's duration is exact: each media object carries
+`duration-us` (and `duration-samples` with `sample-rate` for audio),
+`hls-part-target-us` and `hls-target-duration-us`, beside the old whole
+millisecond keys (`duration-ms` rounded, the targets rounded up) for caches
+that do not read the new ones. With one unit per part the declared part
+target is the longest part seen (the longest frame of a video stream), not
+a configured value. `--fmp4-video-segment-ms` sets the segment duration of a
+video stream; set it to the key-frame interval of the encoder. A key frame
+starts a part, and a segment is a whole number of groups of pictures. One
+long segment, or one part longer than twice the target, does not change the
+declared durations.
+
+`--daw-hls-formats` defaults to `flac,pcm,opus`: PCM and Opus were added
+to the old default of `flac`, which stays, so a source that sends FLAC (the
+default payload of `aep1-48k-probe send`) still gets its rendition. Below
+64 samples FLAC is written as verbatim frames, larger than PCM, so the
+lossless rendition of the smallest parts is PCM; a source that sends all
+three formats can leave FLAC out with `--daw-hls-formats pcm,opus`. fMP4 audio packaging (`--daw-hls-packaging fmp4`)
+still goes through wavey-boxer's millisecond timeline: FLAC and PCM tracks
+use a timescale of 1,000 and Opus decode times are taken from milliseconds.
+The boxer drops a PCM access unit of under 1 ms, so the fMP4 rendition joins
+sub-millisecond PCM epochs into access units of whole milliseconds (four
+12-sample epochs make one 1 ms part): the default one-epoch part becomes
+1 ms there. FLAC frames cannot be joined; FLAC epochs that are not whole
+milliseconds (32 samples) are rounded by the boxer, with a warning. Exact
+2.5 ms Opus, sub-millisecond PCM and 32-sample FLAC parts need the default
+opaque path, or a boxer with a timescale of the sample rate.
+
+Opus Custom frames. The DAW lane's Opus defaults to 1 ms Opus Custom CELT
+frames at 320 kb/s CBR (48 samples; 64 and 72 samples, 1.33 and 1.5 ms, are
+settings of the producer, daw-nexus `--opus-frame-ms`), the smallest frame
+that is at least as good as standard 5 ms at 192 kb/s on PEAQ and ViSQOL;
+1 ms at 256 kb/s is the lower-bandwidth option. A SoundKit v2 Opus packet
+whose `frame_count` is not a multiple of 120 at 48 kHz is Opus Custom
+(`soundkit_opus::custom_frame_size`); it carries no TOC but keeps libopus's
+one-byte signalling header (the libopus default), so a decoder built with
+SoundKit's defaults for that frame count reads it, and the byte checks the
+frame size and channels (`opus_custom::LANE_OPUS_CUSTOM_SIGNALLING`). The
+opaque rendition carries these packets unchanged, one frame per part by
+default (`--audio-part epoch`). A part of a set size must hold
+whole Opus frames: 64-sample frames fit 4 ms parts (three frames) but not
+5 ms parts, and such a rendition is refused with an error naming the
+frame. fMP4 packaging refuses Opus Custom (OpusHead and dOps cannot describe
+it); anything that needs standard Opus (fMP4/Ogg, WebRTC/RTP, talkback, the
+public programme rendition) needs the producer at `--opus-frame-ms 2.5` or
+larger. `aep1-48k-probe` decodes either kind by the frame count of each
+packet: `receive-hls --decode-soundkit-opus` (plain packets with
+`--soundkit-opus-protection plain`, encrypted ones with
+`--soundkit-key-file`), `receive-udp --decode-soundkit-opus`, and
+`decode-soundkit-opus PART...` for saved parts; `--expected-opus-frame-samples`
+makes any other frame size a failure, and the reports give
+`opus_frame_samples` and `opus_mode` (`custom` or `standard`). `send
+--payload opus` sends the lane's default, 1 ms Opus Custom at 320 kb/s
+(`--opus-bitrate 256000` for the lower-bandwidth option, `--epoch-samples 120`
+for standard 2.5 ms Opus).
+
+The per-part send path is short. `--relay-send-batch` (default `true`)
+hands the RelaySession symbols of a part to the kernel in one `sendmmsg`
+call per lane instead of one awaited send per symbol. `--aep1-shared-recovery`
+(default `true`) decodes each AEP1 datagram once: the LL-HLS worker's FEC
+receiver hands every completed epoch to the SoundKit v2 normaliser of the
+mesh lane, which only re-frames it; with `false` the normaliser decodes its
+own copy of every datagram. With `--relay-exclusive` the canonical envelope
+of the byte-FEC cache lane is no longer built for each part.
+
+`--relay-direct-target ADDR` (repeatable, with `--relay-direct-id` per
+target and one `--relay-direct-bind`) also sends each part's source symbols
+straight to the distributors of the contributor's own region, beside the two
+backbone lanes: one hop less for that region. All direct lanes share one
+socket, so a part reaches every direct distributor in one `sendmmsg` call;
+`--relay-direct-repair true` adds the repair symbols. A direct lane never
+fails a part (`sent_direct` is journalled per distributor; failures are
+counted). The symbols are the primary lane's, byte for byte, so a
+distributor that has the contributor registered as a parent keeps whichever
+copy arrives first. av-mesh does not yet register such a parent: a
+distributor rejects RelaySession datagrams from an address that is not one
+of its two backbone parents (`--relay-primary-peer`,
+`--relay-secondary-peer`), at most two parents may join one object, and two
+parents may not share a role. Until av-mesh accepts a third, direct parent,
+leave the direct targets unset.
+
+Audio is kept apart from video on the way out, so that a 4K part's
+hundreds of symbols never hold an audio part back:
+
+- `--relay-class-lanes` (default `false`): each lane is a socket pair on its
+  source endpoint (`SO_REUSEPORT`; the parent's binding of the contributor
+  does not change). Audio streams leave on one socket with `SO_PRIORITY`
+  `--relay-audio-socket-priority` (6: band 0 of a `prio` qdisc) to the
+  parent's port P; video streams leave on the other to
+  P + `--relay-class-port-offset` (1000, the av-mesh receiver's convention),
+  optionally paced with `--relay-video-pacing-mbps` (`SO_MAX_PACING_RATE`,
+  under `fq`). A stream is video from its first part with video, for its
+  source epoch and while it keeps sending video. With `false` every stream
+  shares one socket and goes to P, and each part keeps its own class. It is
+  off by default because only a parent that listens on P + 1000 (av-mesh
+  `--relay-class-threads` with `--relay-controlled-local`, on Linux) takes
+  the video class; the deploy and the lab render it on with their parents.
+- `--relay-audio-inline` (default `true`): audio parts are published on the
+  packager's own task, without a publication worker's queue, and each lane
+  is handed an audio part's symbols with non-blocking `sendmmsg`, one lane
+  after the other with no join; what a full socket buffer does not take
+  waits, in order, in that lane's backlog thread (counted as
+  `lane_backlog_parts`; the lane's object outcome is recorded when the
+  backlog has sent, dropped or expired the part). The journal's
+  `sent_first` is the first datagram of a part handed to the kernel on any
+  lane.
+- `--relay-repair-both-lanes` (default `false`): the primary lane carries
+  the repair symbols of audio parts too, so the primary parent alone
+  recovers a lost audio source (a 4K part's repair stays on the secondary).
+  The parent must accept repair on that lane (av-mesh
+  `--relay-primary-promoted`, a `source_and_repair` carrier link); a parent
+  that does not counts them as unauthorized and drops them, so the deploy
+  renders the two together.
+- `--audio-hot-thread` (default `true`): the DAW media receive, the AEP1
+  recovery and packagers and the inline audio publication run on audio hot
+  threads, each with a single-threaded runtime, `SCHED_FIFO`
+  `--audio-hot-fifo-priority` (10) and thread `i` pinned to
+  `--audio-hot-cpu` (2) + `i` where the host allows it (`CAP_SYS_NICE` or
+  root). Refused, a thread runs with normal scheduling and unpinned, and
+  says so in one info line. The first thread receives and recovers; the
+  rendition workers (one per source, group and format) take the threads in
+  turn from the second. `--audio-hot-workers` sets the number of threads;
+  0 (default) is one per `--daw-hls-formats` format, at most as many as
+  there are CPUs from `--audio-hot-cpu` on.
+
+Each part's RelaySession symbols are encoded source first:
+
+- `--relay-source-first` (default `true`, needs `--relay-send-batch`): a
+  part's source symbols are cut straight from its envelope (RaptorQ is
+  systematic) and handed to every lane that carries them before its repair
+  symbols are computed; the repair then uses `raptorq`'s cached encoding
+  plan for the part's symbol count. relay-session's encoder generates that
+  plan for every object and solves the whole block before the first symbol
+  can leave, which was most of an audio part's `packaged` -> `sent` (about
+  0.2 ms of the 0.23 ms median with three DAW renditions cut together, in
+  the in-process bench `renditions_packaged_to_sent`) and about 5 ms of a
+  500 kB 4K frame. The datagrams are byte for byte relay-session's
+  (tested), each RLS1 datagram is built once for every lane, and the
+  encoder's block ids and packet sequences are atomics, so no publishing
+  thread waits for another's encode. The journal's `encoded` is the
+  source symbols ready; `sent` is still the last source symbol with the
+  kernel on the primary.
+- `--relay-video-symbol-size` (default `0`, the largest symbol that fits a
+  1,472-byte datagram): the RaptorQ symbol size of non-audio objects (video
+  parts and initializations). 1,088 keeps an edge's fast-lane datagram to
+  a client at 1,128 bytes, which fits a WebTransport datagram; it costs
+  about 15% more datagrams per 4K part.
+
+The benchmarks behind these numbers are ignored tests:
+`cargo test --release --bin av-contrib -- --ignored --nocapture
+--test-threads 1` (`hot_path_breakdown_of_an_audio_part`,
+`renditions_packaged_to_sent`, `video_lane_cost_per_part`) and
+`cargo test --release --lib source_first_bench -- --ignored --nocapture`.
 
 The stdin senders are kept for local smoke tests and protocol debugging:
 
@@ -316,8 +515,9 @@ Any compatible sender can publish SRT to
 `local.infidelity.io:27000` with the main profile. RTMP
 compatibility remains available at `rtmp://local.infidelity.io:19350/live` with
 stream key `live-local`.
-The supervisor defaults the LL-HLS part target to 50 ms. Override it with
-`AV_LL_HLS_PART_MS` or `--part-ms`.
+The supervisor passes its LL-HLS part target as `AV_LL_HLS_PART_MS` or
+`--part-ms`. `make service` runs av-contrib alone with `AUDIO_PART=epoch` and
+`VIDEO_PART=frame`.
 
 Useful overrides:
 

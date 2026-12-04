@@ -22,6 +22,7 @@ required-features = ["rist-rs-tools"]
 [dependencies]
 access-unit = "0.1.3"
 anyhow = "1.0"
+arc-swap = "1.7"
 async-trait = "0.1"
 boxer = { package = "wavey-boxer", version = "0.1.0" }
 bytes = "1.9"
@@ -40,9 +41,10 @@ mpeg2ts-reader = { package = "wavey-mpeg2ts-reader", version = "0.1.0" }
 media-object = "0.1.1"
 media-capability = "0.1.1"
 music-audio-session = "0.1.2"
-playlists = "0.1.6"
+playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "4ce6c033c148578877153e34df7091d3ede6eb36", features = ["compact-object"] }
 raptorq-datagram-fec = "0.1.6"
 raptorq-fec-transport = "0.1.4"
+raptorq = "2.0.1"
 relay-session = "0.1.1"
 # rist-rs pin (main). Bump both lines together, and keep
 # the rev equal to the one web-services upload-response pins, so one copy links.
@@ -57,8 +59,13 @@ serde_json = "1.0"
 sha2 = "0.10"
 socket2 = "0.6"
 soundkit-flac = { version = "0.12.3", default-features = false, features = ["packet-codec"] }
-soundkit = "0.12.3"
-soundkit-opus = "0.12.3"
+# SoundKit's native CELT codec with Opus Custom modes (1, 1.33 and 1.5 ms
+# frames), from the branch `opus-custom-1ms` until a release has it. The
+# crates.io soundkit-opus 0.12.3 wrapped libopus-rs and had no custom modes.
+# soundkit-flac stays on crates.io: the repository's 0.13 has no
+# `packet-codec` feature.
+soundkit = { git = "https://github.com/wavey-ai/soundkit.git", branch = "opus-custom-1ms" }
+soundkit-opus = { git = "https://github.com/wavey-ai/soundkit.git", branch = "opus-custom-1ms" }
 synchronized-stems-media = "0.1.1"
 tokio = { version = "1.45", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = "0.26"
@@ -66,9 +73,12 @@ talkback-media = "0.1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 webpki-roots = "1"
+# xxh3 for the identity digests and window digests (A 2.4, 2.6): the
+# version playlists already locks.
+xxhash-rust = { version = "0.8.17", features = ["xxh3"] }
 # web-services pin (main). Both lines must name the same rev.
-av-upload-response = { git = "https://github.com/wavey-ai/web-services.git", rev = "a4461dc315a6b580d49b9484cb13de012b777650", default-features = false, features = ["rist-pure"] }
-av-web-service = { git = "https://github.com/wavey-ai/web-services.git", rev = "a4461dc315a6b580d49b9484cb13de012b777650" }
+av-upload-response = { git = "https://github.com/wavey-ai/web-services.git", rev = "29220c03f833da52d5d5beb80774f0146e7803fa", default-features = false, features = ["rist-pure"] }
+av-web-service = { git = "https://github.com/wavey-ai/web-services.git", rev = "29220c03f833da52d5d5beb80774f0146e7803fa" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 av-traits = { git = "https://github.com/wavey-ai/av-rs.git", rev = "fe1342454a6aad796066fd18268b2a06edec2d4d", optional = true }
@@ -78,4 +88,18 @@ xcoder-quadra = { git = "https://github.com/wavey-ai/av-rs.git", rev = "fe134245
 ed25519-dalek = "2.2"
 
 [patch.crates-io]
-raptorq-datagram-fec = { path = "../raptor-fec/crates/raptorq-datagram-fec" }
+# The packet sequence tracker of 0.1.6 grows without limit after the first
+# lost or reordered datagram of a flow. The fix is on the branch
+# `bounded-sequence-tracker` of raptor-fec until a release has it.
+raptorq-datagram-fec = { git = "https://github.com/wavey-ai/raptor-fec.git", rev = "b6e23355679270a18de0b889cb4e68229da8c10c" }
+# wavey-boxer 0.1.0 drops the first two bytes of every RTMP AAC frame. The
+# fix is 0.1.1 on the branch `fix-rtmp-aac-frame-start` of boxer, which is
+# not published.
+wavey-boxer = { git = "https://github.com/wavey-ai/boxer.git", rev = "ee90c8fe4cdb5e15c462f4532348e59e53bbe06e" }
+# playlists takes access-unit from git (default branch, no rev), so its
+# `Fmp4` would be a different type from the crates.io 0.1.3 that av-contrib,
+# boxer, rtmp-ingress and soundkit-flac use. Cargo refuses a patch of a git
+# source to the same repository at a rev, so playlists' dependency is pinned
+# to the crates.io release instead: one package, versioned and checksummed.
+[patch."https://github.com/wavey-ai/access-unit.git"]
+access-unit = "=0.1.3"

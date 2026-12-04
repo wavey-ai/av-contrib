@@ -2,6 +2,13 @@ use anyhow::{bail, Context, Result};
 use av_contrib::fixture_replay::{
     capture_fixture, replay_fixture, CaptureFixtureOptions, ReplayFixtureOptions,
 };
+use av_contrib::memory;
+use av_contrib::opus_custom::{
+    lane_opus_decoder_matches, new_lane_opus_decoder, new_lane_opus_encoder, opus_mode,
+};
+use av_contrib::pacing_journal::{
+    EpochTiming, JournalTotals, PacingJournal, PacingRecorder, DEFAULT_LATE_THRESHOLD_US,
+};
 use boxer::fmp4::opus_packet_info;
 use bytes::{Buf, Bytes, BytesMut};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -29,11 +36,12 @@ use soundkit::audio_packet::Decoder as _;
 use soundkit::crypto::ChaCha20Poly1305PacketCipher;
 use soundkit::frame_stream::{SoundKitFrameStream, SoundKitFrameStreamOptions};
 use soundkit_flac::{FlacFrameConfig, FlacFrameEncoder, FlacProfile};
-use soundkit_opus::OpusDecoder;
+use soundkit_opus::{OpusDecoder, OpusEncoder};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Once};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -48,7 +56,26 @@ const DEFAULT_GROUP_CHANNELS: u16 = 8;
 const FLAC_MAX_CHANNELS: u16 = 8;
 const LOGICAL_MAX_CHANNELS: u16 = 128;
 const FRAME_COUNT: u32 = 240;
-const FRAME_DURATION: Duration = Duration::from_millis(5);
+/// Default epoch of `send`: 48 samples (1 ms) of PCM or FLAC, and the DAW
+/// lane's Opus frame, 48 samples (1 ms Opus Custom), of Opus.
+const DEFAULT_PCM_EPOCH_SAMPLES: u32 = 48;
+const DEFAULT_OPUS_EPOCH_SAMPLES: u32 = av_contrib::opus_custom::LANE_DEFAULT_OPUS_FRAME_SAMPLES;
+/// Smallest epochs `send` makes: PCM has no codec floor and soundkit-flac's
+/// encoder refuses blocks under 32 samples. Opus takes the frames of
+/// `OPUS_EPOCH_SAMPLES` only.
+const MIN_PCM_EPOCH_SAMPLES: u32 = 12;
+const MIN_FLAC_EPOCH_SAMPLES: u32 = 32;
+const MAX_EPOCH_SAMPLES: u32 = 48_000;
+/// Opus frames the send command codes: Opus Custom (48, 64, 72 samples: 1,
+/// 1.33, 1.5 ms, with libopus's signalling byte, as the DAW lane sends them)
+/// and standard Opus (120 to 960 samples).
+const OPUS_EPOCH_SAMPLES: [u32; 7] = [48, 64, 72, 120, 240, 480, 960];
+/// Opus channels per AEP1 group: one Opus packet per group, as a DAW track
+/// sends it, and libopus codes one or two channels.
+const OPUS_MAX_GROUP_CHANNELS: u16 = 2;
+/// The DAW lane's default Opus bitrate (daw-nexus `LANE_DEFAULT_OPUS_BITRATE`):
+/// 320 kb/s CBR. `send --opus-bitrate 256000` is the lower-bandwidth option.
+const PROBE_OPUS_BITRATE: u32 = av_contrib::opus_custom::LANE_DEFAULT_OPUS_BITRATE;
 const MAX_DATAGRAM_BYTES: usize = 1_200;
 const AUDIO_GROUP_FLAG_DISCONTINUITY: u8 = 1 << 0;
 const AUDIO_GROUP_FLAG_ERASURE: u8 = 1 << 1;
@@ -59,6 +86,24 @@ const H3_PART_PIPELINE_DEPTH: usize = 8;
 const H3_PART_PRELOAD_LEAD: Duration = Duration::from_millis(100);
 const HLS_CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const H3_REQUEST_RECONNECT_LIMIT: u64 = 3;
+/// With --abandon-after-ms, a request this long past the nominal completion of
+/// its part no longer holds back the requests for later parts.
+const H3_PART_OVERDUE_GRACE_NS: u64 = 20_000_000;
+/// Upper bound on unanswered part requests of one reader.
+const H3_PART_PENDING_LIMIT: usize = 4_096;
+
+/// Reconnects that one HTTP/3 reader may make before it fails. A multi-hour
+/// soak raises the limit with NEEDLETAIL_PROBE_H3_RECONNECT_LIMIT, so that a
+/// reader outlives a rare connection reset. The report counts each reconnect.
+fn h3_request_reconnect_limit() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NEEDLETAIL_PROBE_H3_RECONNECT_LIMIT")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(H3_REQUEST_RECONNECT_LIMIT)
+    })
+}
 // Keep four-hour load qualifications bounded while retaining a deterministic,
 // uniform reservoir for latency percentiles. Exact continuity uses a bitset and
 // is never sampled.
@@ -66,7 +111,7 @@ const MAX_LATENCY_SAMPLES: usize = 65_536;
 const MAX_LATE_BUNDLE_OBSERVATIONS: usize = 512;
 
 #[derive(Debug, Parser)]
-#[command(name = "aep1-48k-probe")]
+#[command(name = "aep1-48k-probe", version = av_contrib::build::VERSION)]
 #[command(about = "Generate or receive a deterministic 48 kHz lossless AEP1 stream")]
 struct Args {
     #[command(subcommand)]
@@ -76,8 +121,13 @@ struct Args {
 #[derive(Debug, Subcommand)]
 enum Command {
     Send {
-        #[arg(long)]
-        target: SocketAddr,
+        /// Where the AEP1 datagrams go: a contributor's DAW media address.
+        /// Repeatable (two contributors fed by one encoder): each datagram
+        /// goes to every target, in the order given, before the next
+        /// datagram. A send that fails is counted for its target and stops
+        /// nothing.
+        #[arg(long = "target", required = true, value_name = "ADDR")]
+        targets: Vec<SocketAddr>,
         #[arg(long, default_value_t = 10)]
         duration_seconds: u64,
         /// Also defines the origin Unix-nanosecond clock. Defaults one second ahead.
@@ -85,6 +135,18 @@ enum Command {
         session_id: Option<u64>,
         #[arg(long, value_enum, default_value_t = ProbePayload::Flac)]
         payload: ProbePayload,
+        /// Samples (at 48 kHz) in each epoch. Defaults to 48 (1 ms) for PCM
+        /// and FLAC and to the DAW lane's 48 (1 ms Opus Custom) for Opus.
+        /// PCM takes any value from 12, FLAC from 32, Opus one of 48, 64 or
+        /// 72 (Opus Custom, with the signalling byte) or 120, 240, 480 or
+        /// 960 (standard Opus; 120 is the interop setting).
+        #[arg(long)]
+        epoch_samples: Option<u32>,
+        /// Opus bitrate, CBR, bits per second: the DAW lane's 320000 by
+        /// default; 256000 is the lower-bandwidth option at 1 ms.
+        #[arg(long, default_value_t = PROBE_OPUS_BITRATE,
+              value_parser = clap::value_parser!(u32).range(6_000..=512_000))]
+        opus_bitrate: u32,
         /// Logical channel count for the generated publication.
         #[arg(long, default_value_t = DEFAULT_CHANNELS)]
         channels: u16,
@@ -103,6 +165,44 @@ enum Command {
         repair_percent: u32,
         #[arg(long, default_value_t = 1)]
         min_repair_symbols: u32,
+        /// `precise`: absolute deadlines on a dedicated thread (sleep, then
+        /// spin the last min(300 µs, epoch / 4)). `tokio`: a tokio interval
+        /// of one epoch, which needs epochs of at least 1 ms.
+        #[arg(long, value_enum, default_value_t = SendPace::Precise)]
+        pace: SendPace,
+        /// Write the lateness journal to PATH while sending (NDJSON): a
+        /// `late` line for every epoch that leaves --lateness-journal-us or
+        /// more after its deadline, and a `sec` line a second with the
+        /// lateness and encode figures and the pacing thread's faults,
+        /// involuntary context switches and run delay. The pacer never waits
+        /// for it. Needs --pace precise.
+        #[arg(long, value_name = "PATH")]
+        lateness_journal: Option<PathBuf>,
+        /// Microseconds after its deadline from which an epoch gets a `late`
+        /// line in the journal.
+        #[arg(long, default_value_t = DEFAULT_LATE_THRESHOLD_US, value_name = "US")]
+        lateness_journal_us: u64,
+        /// SCHED_FIFO priority of the pacing thread (0: normal scheduling).
+        /// Needs CAP_SYS_NICE or root; a refusal is one line and the sender
+        /// runs on as it was.
+        #[arg(long, default_value_t = 20,
+              value_parser = clap::value_parser!(u8).range(0..=99))]
+        realtime_priority: u8,
+        /// Pin the pacing thread to this CPU. A thread refused SCHED_FIFO
+        /// is not pinned either. Needs --pace precise.
+        #[arg(long, value_name = "CPU")]
+        pace_cpu: Option<usize>,
+        /// Lock the process's memory (mlockall, now and for later mappings)
+        /// once the PCM file is read and the encoders exist, where the
+        /// process may lock without a limit (root, or RLIMIT_MEMLOCK
+        /// infinite). A refusal is one line.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        mlock: bool,
+        /// Epochs that a scratch encoder makes and drops before epoch 0, so
+        /// that the first epochs of the stream do not pay for the encoder's
+        /// first use. The stream's bytes do not change. 0: none.
+        #[arg(long, default_value_t = 200)]
+        preroll_epochs: u64,
     },
     /// Capture immutable codec-valid SoundKit v2 FLAC+Opus records from a live publication.
     CaptureFixture {
@@ -179,6 +279,16 @@ enum Command {
         deadline_ms: u64,
         #[arg(long, default_value_t = 3)]
         tail_seconds: u64,
+        /// Decode every plain SoundKit Opus epoch received (in arrival
+        /// order), choosing Opus Custom or standard Opus by its frame count.
+        #[arg(long, default_value_t = false)]
+        decode_soundkit_opus: bool,
+        /// Every SoundKit Opus packet must declare this many samples per frame.
+        #[arg(long)]
+        expected_opus_frame_samples: Option<u32>,
+        /// Write the decoded interleaved S16LE PCM (single group only).
+        #[arg(long)]
+        decoded_pcm_output: Option<PathBuf>,
     },
     ReceiveWebtransport {
         #[arg(long)]
@@ -201,6 +311,11 @@ enum Command {
         deadline_ms: u64,
         #[arg(long, default_value_t = 3)]
         tail_seconds: u64,
+        /// Samples per epoch of the sender, for the expected epoch count.
+        /// By default the frame count of the first epoch received (and 240,
+        /// 5 ms, if none arrives).
+        #[arg(long)]
+        epoch_samples: Option<u32>,
     },
     ReceiveHls {
         #[arg(long)]
@@ -245,21 +360,73 @@ enum Command {
         /// PCM channels carried by this LL-HLS rendition; required for ipcm size checks.
         #[arg(long, default_value_t = 0)]
         expected_pcm_channels: u16,
+        /// Packet protection the SoundKit Opus rendition must carry. Production
+        /// publishers encrypt every packet. The direct qualification source
+        /// publishes plain packets, which must then carry a valid packet CRC32.
+        #[arg(long, value_enum, default_value_t = SoundkitOpusProtection::Encrypted)]
+        soundkit_opus_protection: SoundkitOpusProtection,
+        /// Object sequence of the part at offset zero of the publication. A
+        /// reader that joins at --start-offset-ms then starts at exactly this
+        /// sequence plus the offset in parts. Without it a late reader takes
+        /// the newest playlist part as its first part, which places an opaque
+        /// part (no timestamp of its own) only as exactly as the join time.
+        #[arg(long)]
+        object_sequence_origin: Option<u64>,
+        /// Milliseconds after its nominal time at which a part that the edge
+        /// does not have is given up: it is not requested again and counts as
+        /// missing. Later parts are requested on time while an earlier part is
+        /// overdue. Without this option a reader asks for a missing part until
+        /// the run ends, and every part after it is late or missing.
+        #[arg(long)]
+        abandon_after_ms: Option<u64>,
         /// Decimal SoundKit media key, read from this file, for consumer-side Opus decode.
         #[arg(long)]
         soundkit_key_file: Option<PathBuf>,
+        /// Decode every SoundKit Opus part as a consumer would. Encrypted
+        /// packets need --soundkit-key-file; plain packets
+        /// (--soundkit-opus-protection plain) need no key. Implied by
+        /// --soundkit-key-file, --decoded-pcm-output and --reference-pcm-s16le.
+        #[arg(long, default_value_t = false)]
+        decode_soundkit_opus: bool,
+        /// Every SoundKit Opus packet must declare this many samples per
+        /// frame: 48, 64 or 72 for 1, 1.33 or 1.5 ms Opus Custom, 120 or more
+        /// for standard Opus. A part with another frame size counts as an
+        /// invalid Opus part.
+        #[arg(long)]
+        expected_opus_frame_samples: Option<u32>,
         /// Write consumer-decoded interleaved S16LE PCM to this path.
-        #[arg(long, requires = "soundkit_key_file")]
+        #[arg(long)]
         decoded_pcm_output: Option<PathBuf>,
         /// Save each accepted opaque/media LL-HLS part body for offline inspection.
         #[arg(long)]
         raw_part_output_dir: Option<PathBuf>,
         /// Compare decoded Opus with this interleaved S16LE PCM reference.
-        #[arg(long, requires = "soundkit_key_file")]
+        #[arg(long)]
         reference_pcm_s16le: Option<PathBuf>,
         /// Leading silent source frames inserted before the reference stem.
         #[arg(long, default_value_t = 512)]
         reference_leading_silence_frames: usize,
+    },
+    /// Decode saved opaque SoundKit Opus parts (for example from
+    /// receive-hls --raw-part-output-dir), in the order given, with the
+    /// consumer receive-hls uses: Opus Custom or standard Opus by each
+    /// packet's frame count. Prints the consumer report.
+    DecodeSoundkitOpus {
+        /// Part files, one opaque LL-HLS part each, in media order.
+        #[arg(required = true)]
+        parts: Vec<PathBuf>,
+        /// Packet protection: plain packets need no key; encrypted packets
+        /// need --soundkit-key-file.
+        #[arg(long, value_enum, default_value_t = SoundkitOpusProtection::Plain)]
+        soundkit_opus_protection: SoundkitOpusProtection,
+        #[arg(long)]
+        soundkit_key_file: Option<PathBuf>,
+        /// Every packet must declare this many samples per frame.
+        #[arg(long)]
+        expected_opus_frame_samples: Option<u32>,
+        /// Write the decoded interleaved S16LE PCM to this path.
+        #[arg(long)]
+        decoded_pcm_output: Option<PathBuf>,
     },
     /// Run many independent persistent LL-HLS clients in one Rust process.
     LoadHls {
@@ -321,13 +488,35 @@ enum Command {
         /// PCM channels carried by this LL-HLS rendition; required for ipcm size checks.
         #[arg(long, default_value_t = 0)]
         expected_pcm_channels: u16,
+        /// Packet protection the SoundKit Opus rendition must carry. Production
+        /// publishers encrypt every packet. The direct qualification source
+        /// publishes plain packets, which must then carry a valid packet CRC32.
+        #[arg(long, value_enum, default_value_t = SoundkitOpusProtection::Encrypted)]
+        soundkit_opus_protection: SoundkitOpusProtection,
+        /// Object sequence of the part at offset zero of the publication. A
+        /// reader that joins at --start-offset-ms then starts at exactly this
+        /// sequence plus the offset in parts. Without it a late reader takes
+        /// the newest playlist part as its first part, which places an opaque
+        /// part (no timestamp of its own) only as exactly as the join time.
+        #[arg(long)]
+        object_sequence_origin: Option<u64>,
+        /// Milliseconds after its nominal time at which a part that the edge
+        /// does not have is given up: it is not requested again and counts as
+        /// missing. Later parts are requested on time while an earlier part is
+        /// overdue. Without this option a reader asks for a missing part until
+        /// the run ends, and every part after it is late or missing.
+        #[arg(long)]
+        abandon_after_ms: Option<u64>,
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ProbePayload {
     Flac,
     Pcm,
+    /// CELT Opus frames encoded from the same PCM, framed as the DAW
+    /// source frames its SoundKit Opus packets.
+    Opus,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, ValueEnum)]
@@ -371,6 +560,26 @@ enum HlsTransport {
     Http1,
 }
 
+/// Packet protection expected of a SoundKit v2 Opus rendition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SoundkitOpusProtection {
+    /// Every packet carries the encrypted flag. A packet CRC32 is verified
+    /// when the packet carries one.
+    Encrypted,
+    /// No packet carries the encrypted flag, and every packet carries a
+    /// packet CRC32 that matches its header and payload.
+    Plain,
+}
+
+impl SoundkitOpusProtection {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Encrypted => "encrypted",
+            Self::Plain => "plain",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum HlsAudioCodec {
     Flac,
@@ -379,6 +588,9 @@ enum HlsAudioCodec {
     SoundkitOpus,
     Ipcm,
     Fpcm,
+    /// H.264 video in fMP4 parts, with or without an audio track. The probe
+    /// checks the structure and the timeline of each part. It does not decode.
+    H264,
 }
 
 impl HlsAudioCodec {
@@ -390,13 +602,14 @@ impl HlsAudioCodec {
             Self::SoundkitOpus => "soundkit_opus",
             Self::Ipcm => "ipcm_s24le",
             Self::Fpcm => "fpcm_f32le",
+            Self::H264 => "h264_fmp4",
         }
     }
 
     fn media_extension(self) -> &'static str {
         match self {
             Self::OpaqueFlac | Self::SoundkitOpus => "bin",
-            Self::Flac | Self::Opus | Self::Ipcm | Self::Fpcm => "mp4",
+            Self::Flac | Self::Opus | Self::Ipcm | Self::Fpcm | Self::H264 => "mp4",
         }
     }
 
@@ -407,6 +620,7 @@ impl HlsAudioCodec {
             Self::Opus => Some(b"Opus"),
             Self::Ipcm => Some(b"ipcm"),
             Self::Fpcm => Some(b"fpcm"),
+            Self::H264 => Some(b"avc1"),
         }
     }
 }
@@ -425,6 +639,31 @@ impl ProbePayload {
         match self {
             Self::Flac => "flac",
             Self::Pcm => "pcm_s24le",
+            Self::Opus => "opus",
+        }
+    }
+
+    fn default_epoch_samples(self) -> u32 {
+        match self {
+            Self::Opus => DEFAULT_OPUS_EPOCH_SAMPLES,
+            Self::Flac | Self::Pcm => DEFAULT_PCM_EPOCH_SAMPLES,
+        }
+    }
+
+    /// The epoch size, or why it cannot be sent in this payload.
+    fn epoch_samples(self, requested: Option<u32>) -> Result<u32> {
+        let samples = requested.unwrap_or_else(|| self.default_epoch_samples());
+        match self {
+            Self::Pcm if !(MIN_PCM_EPOCH_SAMPLES..=MAX_EPOCH_SAMPLES).contains(&samples) => bail!(
+                "--epoch-samples {samples}: PCM takes {MIN_PCM_EPOCH_SAMPLES} to {MAX_EPOCH_SAMPLES} samples"
+            ),
+            Self::Flac if !(MIN_FLAC_EPOCH_SAMPLES..=MAX_EPOCH_SAMPLES).contains(&samples) => bail!(
+                "--epoch-samples {samples}: FLAC takes {MIN_FLAC_EPOCH_SAMPLES} to {MAX_EPOCH_SAMPLES} samples"
+            ),
+            Self::Opus if !OPUS_EPOCH_SAMPLES.contains(&samples) => bail!(
+                "--epoch-samples {samples}: Opus takes one of 48, 64 or 72 samples (Opus Custom) or 120, 240, 480 or 960 (standard Opus)"
+            ),
+            _ => Ok(samples),
         }
     }
 }
@@ -449,6 +688,9 @@ impl ProbeSignal {
     }
 }
 
+/// The stream's PCM. A clone shares the file's bytes: the preroll's
+/// scratch encoder reads the same memory as the stream's.
+#[derive(Clone)]
 enum PcmSource {
     Generated(ProbeSignal),
     File(LoopingPcm),
@@ -480,16 +722,27 @@ impl PcmSource {
         }
     }
 
-    fn group_s24le(&self, first_sample: u64, channel_start: u16, channels: u16) -> Vec<u8> {
+    fn group_s24le(
+        &self,
+        first_sample: u64,
+        frame_count: u32,
+        channel_start: u16,
+        channels: u16,
+    ) -> Vec<u8> {
         match self {
-            Self::Generated(signal) => signal_s24le(first_sample, channel_start, channels, *signal),
-            Self::File(source) => source.group_s24le(first_sample, channel_start, channels),
+            Self::Generated(signal) => {
+                signal_s24le(first_sample, frame_count, channel_start, channels, *signal)
+            }
+            Self::File(source) => {
+                source.group_s24le(first_sample, frame_count, channel_start, channels)
+            }
         }
     }
 }
 
+#[derive(Clone)]
 struct LoopingPcm {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     channels: usize,
     frames: usize,
 }
@@ -512,21 +765,27 @@ impl LoopingPcm {
         }
         Ok(Self {
             frames: bytes.len() / frame_bytes,
-            bytes,
+            bytes: Arc::new(bytes),
             channels,
         })
     }
 
-    fn group_s24le(&self, first_sample: u64, channel_start: u16, channels: u16) -> Vec<u8> {
+    fn group_s24le(
+        &self,
+        first_sample: u64,
+        frame_count: u32,
+        channel_start: u16,
+        channels: u16,
+    ) -> Vec<u8> {
         let channel_start = usize::from(channel_start);
         let channels = usize::from(channels);
         debug_assert!(channel_start + channels <= self.channels);
         let frame_bytes = self.channels * 3;
         let group_bytes = channels * 3;
         let channel_offset = channel_start * 3;
-        let mut pcm = Vec::with_capacity(FRAME_COUNT as usize * group_bytes);
+        let mut pcm = Vec::with_capacity(frame_count as usize * group_bytes);
         let mut source_frame = (first_sample % self.frames as u64) as usize;
-        for _ in 0..FRAME_COUNT {
+        for _ in 0..frame_count {
             let start = source_frame * frame_bytes + channel_offset;
             pcm.extend_from_slice(&self.bytes[start..start + group_bytes]);
             source_frame += 1;
@@ -552,17 +811,68 @@ struct SendReport {
     group_ids: Vec<u16>,
     sample_rate: u32,
     channels: u16,
+    /// Samples in each epoch (`--epoch-samples`); `frame_count` is the same
+    /// number under its old name.
     frame_count: u32,
+    epoch_samples: u32,
+    epoch_duration_us: f64,
     duration_seconds: u64,
     epochs: u64,
+    /// The stream's datagrams and their bytes, each counted once however
+    /// many targets it went to; `targets` has what each target was sent.
     source_datagrams: u64,
     repair_datagrams: u64,
     wire_bytes: u64,
+    /// One entry per `--target`, in the order given.
+    targets: Vec<TargetReport>,
+    /// Sends that failed, over all targets.
+    target_errors: u64,
     lossless_payload_bytes: u64,
     pcm_reference_bytes: u64,
     wire_overhead_ratio: f64,
     wire_to_pcm_ratio: f64,
     elapsed_ms: u64,
+    /// SIGTERM or SIGINT stopped the sender before `duration_seconds`;
+    /// `epochs` and the lateness cover the epochs it sent.
+    stopped_by_signal: bool,
+    /// `precise` or `tokio` (`--pace`).
+    pace: &'static str,
+    /// How long before each deadline the precise pacer stops sleeping and
+    /// spins: min(300 µs, epoch / 4).
+    spin_budget_us: f64,
+    /// First datagram of each epoch handed to the kernel, after the epoch's
+    /// absolute deadline `session_id + epoch * epoch duration`.
+    send_lateness_ms: Percentiles,
+    /// Last datagram of each epoch handed to the kernel, after the deadline.
+    send_complete_lateness_ms: Percentiles,
+    /// Time to make the datagrams of each epoch, included in the lateness.
+    encode_ms: Percentiles,
+    /// The pacing thread runs SCHED_FIFO (`--realtime-priority`).
+    realtime: bool,
+    /// The CPU the pacing thread is pinned to (`--pace-cpu`).
+    pinned: Option<usize>,
+    /// The process's memory is locked (`--mlock`).
+    memory_locked: bool,
+    /// Epochs that the scratch encoder made before epoch 0
+    /// (`--preroll-epochs`, fewer when the session was about to start).
+    preroll_epochs: u64,
+    /// What the lateness journal wrote (`--lateness-journal`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lateness_journal: Option<JournalTotals>,
+}
+
+/// What one `--target` of the sender was sent.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct TargetReport {
+    target: SocketAddr,
+    /// Datagrams handed to the kernel for this target, and their bytes.
+    datagrams: u64,
+    wire_bytes: u64,
+    /// Sends to this target that failed.
+    errors: u64,
+    /// The last of those errors.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -603,6 +913,10 @@ struct ReceiveReport {
     render_ready_latency_ms: Percentiles,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     latency_time_series: Vec<UdpLatencyBucket>,
+    #[serde(flatten)]
+    opus_frames: OpusFrameReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    opus_consumer: Option<OpusConsumerReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -649,9 +963,45 @@ struct ReceiveFormatState {
     received_pcm_frames: u64,
     latencies_ns: Vec<u64>,
     latency_buckets: BTreeMap<(u8, u64), UdpLatencyBucketSamples>,
+    /// Frame count of the first selected epoch received: the sender's
+    /// epoch size (`send --epoch-samples`).
+    epoch_frames: Option<u32>,
+}
+
+/// The epoch of the old fixed sender, 5 ms: what a receiver assumes when it
+/// has neither a setting nor an epoch to go by.
+const LEGACY_EPOCH_SAMPLES: u32 = 240;
+
+/// A note for the sender's stderr when its epochs are not 5 ms: receivers
+/// that still count 5 ms epochs report wrong expected and missing counts.
+fn receiver_epoch_note(epoch_samples: u32) -> Option<String> {
+    (epoch_samples != LEGACY_EPOCH_SAMPLES).then(|| {
+        format!(
+            "note: epochs of {epoch_samples} samples. receive-udp still counts expected and \
+             missing epochs (and its per-second buckets) for 240-sample (5 ms) epochs, so its \
+             loss figures are wrong for this run; receive-webtransport counts from the epochs \
+             it receives (or --epoch-samples); receive-hls tracks parts of whole milliseconds \
+             only (--part-ms)."
+        )
+    })
 }
 
 impl ReceiveFormatState {
+    /// Epochs of one format that the sender makes in `duration_seconds`:
+    /// from `epoch_samples` if given, else from the epochs received, else
+    /// 5 ms epochs. A fixed 5 ms hid loss once the sender's default epoch
+    /// became 1 ms: 1,000 epochs a second arrived against 200 expected, so
+    /// the missing count read 0 at 50% loss.
+    fn expected_epochs(&self, duration_seconds: u64, epoch_samples: Option<u32>) -> u64 {
+        let epoch_samples = epoch_samples
+            .or(self.epoch_frames)
+            .filter(|samples| *samples > 0)
+            .unwrap_or(LEGACY_EPOCH_SAMPLES);
+        duration_seconds
+            .saturating_mul(u64::from(SAMPLE_RATE))
+            .saturating_div(u64::from(epoch_samples))
+    }
+
     fn new(formats: &[ReceiveAudioFormat]) -> Result<Self> {
         let formats = formats
             .iter()
@@ -679,6 +1029,7 @@ impl ReceiveFormatState {
             received_pcm_frames: 0,
             latencies_ns: Vec::new(),
             latency_buckets: BTreeMap::new(),
+            epoch_frames: None,
         })
     }
 
@@ -687,8 +1038,15 @@ impl ReceiveFormatState {
         group: &DecodedMultichannelAudioGroup,
         arrival_ns: u64,
         deadline_ms: u64,
+        window: &ReceiveWindow,
     ) {
         if group.payload_kind != AudioPayloadKind::SoundKitV2 {
+            return;
+        }
+        let capture_ns = group.session_id.saturating_add(
+            group.pts_samples.saturating_mul(1_000_000_000) / u64::from(group.sample_rate),
+        );
+        if !window.counts(capture_ns) {
             return;
         }
         let Some(format) = ReceiveAudioFormat::from_soundkit_v2_payload(&group.payload) else {
@@ -705,14 +1063,14 @@ impl ReceiveFormatState {
         if !self.formats.contains(&format) {
             return;
         }
+        if self.epoch_frames.is_none() && group.frame_count > 0 {
+            self.epoch_frames = Some(group.frame_count);
+        }
         if !self.selected_epochs.insert((format, group.epoch_id)) {
             self.duplicate_or_late_epochs = self.duplicate_or_late_epochs.saturating_add(1);
             return;
         }
 
-        let capture_ns = group.session_id.saturating_add(
-            group.pts_samples.saturating_mul(1_000_000_000) / u64::from(group.sample_rate),
-        );
         let latency_ns = arrival_ns.saturating_sub(capture_ns);
         let deadline_missed = latency_ns > deadline_ms.saturating_mul(1_000_000);
         if deadline_missed {
@@ -734,12 +1092,11 @@ impl ReceiveFormatState {
             .selected_raptorq_fragments_recovered
             .saturating_add(u64::from(group.raptorq_recovered_fragments));
         self.latencies_ns.push(latency_ns);
-        let pts_ms = group
-            .pts_samples
-            .saturating_mul(1_000)
-            .saturating_div(u64::from(group.sample_rate));
         self.latency_buckets
-            .entry((receive_audio_format_order(format), pts_ms / 1_000))
+            .entry((
+                receive_audio_format_order(format),
+                window.second_of(capture_ns),
+            ))
             .or_default()
             .record(latency_ns, deadline_missed, erasure, discontinuity);
     }
@@ -817,12 +1174,17 @@ struct HlsReceiveReport {
     init_audio_codec: Option<&'static str>,
     init_audio_codec_verified: bool,
     expected_pcm_channels: u16,
+    soundkit_opus_protection: &'static str,
     pcm_media_parts_verified: u64,
     pcm_media_size_mismatches: u64,
     opaque_flac_media_parts_verified: u64,
     opaque_flac_frame_mismatches: u64,
     opus_media_parts_verified: u64,
     opus_media_packet_mismatches: u64,
+    fmp4_video_parts_verified: u64,
+    fmp4_video_part_mismatches: u64,
+    #[serde(flatten)]
+    opus_frames: OpusFrameReport,
     opus_consumer: Option<OpusConsumerReport>,
     playlist_has_ll_hls_tags: bool,
     publication_to_cache_latency_ms: Percentiles,
@@ -836,8 +1198,14 @@ struct HlsReceiveReport {
 
 #[derive(Debug, Serialize)]
 struct OpusConsumerReport {
+    protection: &'static str,
+    /// Frame counts of the decoded packets (48 for 1 ms Opus Custom).
+    opus_frame_samples: Vec<u32>,
+    /// `custom`, `standard`, `mixed` or none.
+    opus_mode: Option<&'static str>,
     soundkit_v2_packets: u64,
     encrypted_packets: u64,
+    plain_packets: u64,
     decoded_opus_packets: u64,
     sample_rate: u32,
     channels: u8,
@@ -877,6 +1245,7 @@ struct HlsLoadReport {
     arrival_seed: u64,
     expected_audio_codec: &'static str,
     expected_pcm_channels: u16,
+    soundkit_opus_protection: &'static str,
     customers_requested: usize,
     h3_connections: usize,
     readers_requested: usize,
@@ -893,6 +1262,7 @@ struct HlsLoadReport {
     pcm_media_size_mismatches_total: u64,
     opaque_flac_frame_mismatches_total: u64,
     opus_media_packet_mismatches_total: u64,
+    fmp4_video_part_mismatches_total: u64,
     playlist_verified_readers: usize,
     wire_bytes_total: u64,
     connection_setup_ms: Percentiles,
@@ -1277,6 +1647,7 @@ struct WebTransportReceiveOptions<'a> {
     duration_seconds: u64,
     deadline_ms: u64,
     tail_seconds: u64,
+    epoch_samples: Option<u32>,
 }
 
 struct UdpReceiveOptions<'a> {
@@ -1289,6 +1660,9 @@ struct UdpReceiveOptions<'a> {
     duration_seconds: u64,
     deadline_ms: u64,
     tail_seconds: u64,
+    decode_soundkit_opus: bool,
+    expected_opus_frame_samples: Option<u32>,
+    decoded_pcm_output: Option<&'a Path>,
 }
 
 struct HlsReceiveOptions<'a> {
@@ -1309,7 +1683,12 @@ struct HlsReceiveOptions<'a> {
     tail_seconds: u64,
     expected_audio_codec: HlsAudioCodec,
     expected_pcm_channels: u16,
+    soundkit_opus_protection: SoundkitOpusProtection,
+    object_sequence_origin: Option<u64>,
+    abandon_after_ms: Option<u64>,
     soundkit_key_file: Option<&'a Path>,
+    decode_soundkit_opus: bool,
+    expected_opus_frame_samples: Option<u32>,
     decoded_pcm_output: Option<&'a Path>,
     raw_part_output_dir: Option<&'a Path>,
     reference_pcm_s16le: Option<&'a Path>,
@@ -1340,11 +1719,20 @@ struct HlsLoadOptions {
     arrival_seed: u64,
     expected_audio_codec: HlsAudioCodec,
     expected_pcm_channels: u16,
+    soundkit_opus_protection: SoundkitOpusProtection,
+    object_sequence_origin: Option<u64>,
+    abandon_after_ms: Option<u64>,
 }
 
 struct SoundKitOpusConsumer {
     parser: SoundKitFrameStream,
+    /// Encrypted (with the media key) or plain packets (CRC required).
+    protection: SoundkitOpusProtection,
     decoder: Option<OpusDecoder>,
+    /// Frame counts of the decoded packets, and the one every packet must
+    /// have, if any.
+    frame_samples: std::collections::BTreeSet<u32>,
+    expected_frame_samples: Option<u32>,
     next_sequence: u64,
     pending_parts: BTreeMap<u64, Vec<u8>>,
     decoded_pcm: Vec<i16>,
@@ -1356,6 +1744,7 @@ struct SoundKitOpusConsumer {
     reference_window_frames: Option<usize>,
     soundkit_v2_packets: u64,
     encrypted_packets: u64,
+    plain_packets: u64,
     decoded_opus_packets: u64,
     sample_rate: u32,
     channels: u8,
@@ -1365,20 +1754,47 @@ struct SoundKitOpusConsumer {
     peak: u16,
 }
 
+/// What the consumer decodes and where it writes and compares the PCM.
+struct OpusConsumerOptions<'a> {
+    first_sequence: u64,
+    decoded_pcm_output: Option<&'a Path>,
+    reference_pcm_s16le: Option<&'a Path>,
+    reference_leading_silence_frames: usize,
+    reference_start_offset_ms: u64,
+    reference_window_ms: u64,
+    expected_frame_samples: Option<u32>,
+}
+
 impl SoundKitOpusConsumer {
-    fn from_key_file(
-        key_file: &Path,
-        first_sequence: u64,
-        decoded_pcm_output: Option<&Path>,
-        reference_pcm_s16le: Option<&Path>,
-        reference_leading_silence_frames: usize,
-        reference_start_offset_ms: u64,
-        reference_window_ms: u64,
-    ) -> Result<Self> {
+    /// A consumer of encrypted packets, with the media key in `key_file`.
+    fn from_key_file(key_file: &Path, options: OpusConsumerOptions<'_>) -> Result<Self> {
         let encoded_key = std::fs::read_to_string(key_file)
             .with_context(|| format!("read SoundKit key file {}", key_file.display()))?;
         let cipher = ChaCha20Poly1305PacketCipher::new_from_decimal_key(encoded_key.trim())
             .context("SoundKit key file did not contain a valid decimal key")?;
+        Self::new(Some(cipher), SoundkitOpusProtection::Encrypted, options)
+    }
+
+    /// A consumer of plain packets (`--soundkit-opus-protection plain`):
+    /// every packet must carry a matching packet CRC32 and no encryption.
+    fn plain(options: OpusConsumerOptions<'_>) -> Result<Self> {
+        Self::new(None, SoundkitOpusProtection::Plain, options)
+    }
+
+    fn new(
+        cipher: Option<ChaCha20Poly1305PacketCipher>,
+        protection: SoundkitOpusProtection,
+        options: OpusConsumerOptions<'_>,
+    ) -> Result<Self> {
+        let OpusConsumerOptions {
+            first_sequence,
+            decoded_pcm_output,
+            reference_pcm_s16le,
+            reference_leading_silence_frames,
+            reference_start_offset_ms,
+            reference_window_ms,
+            expected_frame_samples,
+        } = options;
         let reference_pcm_bytes = reference_pcm_s16le
             .map(|path| {
                 std::fs::read(path)
@@ -1387,10 +1803,13 @@ impl SoundKitOpusConsumer {
             .transpose()?;
         Ok(Self {
             parser: SoundKitFrameStream::new(SoundKitFrameStreamOptions {
-                cipher: Some(cipher),
+                cipher,
                 ..SoundKitFrameStreamOptions::default()
             }),
+            protection,
             decoder: None,
+            frame_samples: std::collections::BTreeSet::new(),
+            expected_frame_samples,
             next_sequence: first_sequence,
             pending_parts: BTreeMap::new(),
             decoded_pcm: Vec::new(),
@@ -1403,6 +1822,7 @@ impl SoundKitOpusConsumer {
                 .then(|| millis_to_frames(reference_window_ms)),
             soundkit_v2_packets: 0,
             encrypted_packets: 0,
+            plain_packets: 0,
             decoded_opus_packets: 0,
             sample_rate: 0,
             channels: 0,
@@ -1452,20 +1872,44 @@ impl SoundKitOpusConsumer {
                     frame.header.encoding()
                 );
             }
-            if !frame.encrypted {
-                bail!("private SoundKit v2 Opus packet was not encrypted");
+            match self.protection {
+                SoundkitOpusProtection::Encrypted => {
+                    if !frame.encrypted {
+                        bail!("private SoundKit v2 Opus packet was not encrypted");
+                    }
+                    self.encrypted_packets = self.encrypted_packets.saturating_add(1);
+                }
+                SoundkitOpusProtection::Plain => {
+                    if frame.encrypted {
+                        bail!("plain SoundKit v2 Opus consumer received an encrypted packet");
+                    }
+                    // The parser verified the CRC32 of every packet that
+                    // carries one; plain packets must carry one.
+                    if frame.header.packet_crc32_value().is_none() {
+                        bail!("plain SoundKit v2 Opus packet carried no packet CRC32");
+                    }
+                    self.plain_packets = self.plain_packets.saturating_add(1);
+                }
             }
-            self.encrypted_packets = self.encrypted_packets.saturating_add(1);
             let sample_rate = frame.header.sample_rate();
             let channels = frame.header.channels();
             let frame_count = frame.header.frame_count();
             if sample_rate == 0 || channels == 0 || frame_count == 0 {
                 bail!("SoundKit v2 Opus packet declared invalid audio dimensions");
             }
+            if let Some(expected) = self.expected_frame_samples {
+                if frame_count != expected {
+                    bail!(
+                        "SoundKit v2 Opus packet of {frame_count} samples ({} Opus); \
+                         --expected-opus-frame-samples is {expected}",
+                        opus_mode(sample_rate, frame_count)
+                    );
+                }
+            }
+            self.frame_samples.insert(frame_count);
             if self.sample_rate == 0 {
                 self.sample_rate = sample_rate;
                 self.channels = channels;
-                self.decoder = Some(OpusDecoder::new(sample_rate as usize, channels as usize));
             } else if self.sample_rate != sample_rate || self.channels != channels {
                 bail!(
                     "SoundKit v2 Opus format changed from {} Hz/{} ch to {} Hz/{} ch",
@@ -1473,6 +1917,17 @@ impl SoundKitOpusConsumer {
                     self.channels,
                     sample_rate,
                     channels
+                );
+            }
+            // The header's frame count chooses Opus Custom (48, 64, 72
+            // samples, signalling byte on) or standard Opus; a change of
+            // frame size starts a new decoder.
+            if !self.decoder.as_ref().is_some_and(|decoder| {
+                lane_opus_decoder_matches(decoder, sample_rate, usize::from(channels), frame_count)
+            }) {
+                self.decoder = Some(
+                    new_lane_opus_decoder(sample_rate, usize::from(channels), frame_count)
+                        .map_err(anyhow::Error::msg)?,
                 );
             }
             let sample_capacity = usize::try_from(frame_count)
@@ -1544,8 +1999,12 @@ impl SoundKitOpusConsumer {
                 )
             })
             .transpose()?;
+        let protected_packets = match self.protection {
+            SoundkitOpusProtection::Encrypted => self.encrypted_packets,
+            SoundkitOpusProtection::Plain => self.plain_packets,
+        };
         let waveform_verified = self.soundkit_v2_packets > 0
-            && self.soundkit_v2_packets == self.encrypted_packets
+            && self.soundkit_v2_packets == protected_packets
             && self.soundkit_v2_packets == self.decoded_opus_packets
             && self.decoded_pcm_frames > 0
             && self.pending_parts.is_empty()
@@ -1554,9 +2013,15 @@ impl SoundKitOpusConsumer {
             && comparison
                 .as_ref()
                 .is_none_or(|comparison| comparison.normalized_correlation >= 0.70);
+        let opus_frame_samples = self.frame_samples.iter().copied().collect::<Vec<_>>();
+        let opus_mode = opus_modes(self.sample_rate, &opus_frame_samples);
         Ok(OpusConsumerReport {
+            protection: self.protection.as_str(),
+            opus_frame_samples,
+            opus_mode,
             soundkit_v2_packets: self.soundkit_v2_packets,
             encrypted_packets: self.encrypted_packets,
+            plain_packets: self.plain_packets,
             decoded_opus_packets: self.decoded_opus_packets,
             sample_rate: self.sample_rate,
             channels: self.channels,
@@ -1573,6 +2038,109 @@ impl SoundKitOpusConsumer {
             waveform_verified,
         })
     }
+}
+
+/// `custom`, `standard` or `mixed` for the Opus frame sizes seen, or none.
+fn opus_modes(sample_rate: u32, frame_samples: &[u32]) -> Option<&'static str> {
+    let mut modes = frame_samples
+        .iter()
+        .map(|frames| opus_mode(sample_rate, *frames))
+        .collect::<Vec<_>>();
+    modes.dedup();
+    match modes.as_slice() {
+        [] => None,
+        [mode] => Some(*mode),
+        _ => Some("mixed"),
+    }
+}
+
+/// The Opus frame sizes of the SoundKit Opus parts a reader received.
+struct OpusFrameObservation {
+    expected: Option<u32>,
+    observed: std::collections::BTreeSet<u32>,
+    mismatched_parts: u64,
+}
+
+impl OpusFrameObservation {
+    fn new(expected: Option<u32>) -> Self {
+        Self {
+            expected,
+            observed: std::collections::BTreeSet::new(),
+            mismatched_parts: 0,
+        }
+    }
+
+    /// Records the frame counts of a SoundKit Opus part's packets; false
+    /// when one differs from the expected frame. Other codecs pass.
+    fn observe(&mut self, codec: HlsAudioCodec, part: &[u8]) -> bool {
+        if codec != HlsAudioCodec::SoundkitOpus {
+            return true;
+        }
+        let mut matches = true;
+        for frame_count in soundkit_v2_frame_counts(part) {
+            self.observed.insert(frame_count);
+            if self
+                .expected
+                .is_some_and(|expected| expected != frame_count)
+            {
+                matches = false;
+            }
+        }
+        if !matches {
+            self.mismatched_parts = self.mismatched_parts.saturating_add(1);
+        }
+        matches
+    }
+
+    fn report(&self) -> OpusFrameReport {
+        let opus_frame_samples = self.observed.iter().copied().collect::<Vec<_>>();
+        OpusFrameReport {
+            opus_mode: opus_modes(SAMPLE_RATE, &opus_frame_samples),
+            opus_frame_samples,
+            expected_opus_frame_samples: self.expected,
+            opus_frame_samples_mismatched_parts: self.mismatched_parts,
+        }
+    }
+}
+
+#[derive(Debug, Default, Serialize)]
+struct OpusFrameReport {
+    /// Frame counts of the SoundKit Opus packets received (48 for 1 ms
+    /// Opus Custom, 120 for 2.5 ms standard Opus).
+    opus_frame_samples: Vec<u32>,
+    /// `custom`, `standard`, `mixed` or none.
+    opus_mode: Option<&'static str>,
+    expected_opus_frame_samples: Option<u32>,
+    opus_frame_samples_mismatched_parts: u64,
+}
+
+/// The frame counts of the SoundKit v2 packets in `bytes`, up to the first
+/// one that does not parse.
+fn soundkit_v2_frame_counts(mut bytes: &[u8]) -> Vec<u32> {
+    let mut counts = Vec::new();
+    while !bytes.is_empty() {
+        let Ok(header_size) = FrameHeaderV2::header_size(bytes) else {
+            break;
+        };
+        let Some(header_bytes) = bytes.get(..header_size) else {
+            break;
+        };
+        let Ok(header) = FrameHeaderV2::decode(&mut &header_bytes[..]) else {
+            break;
+        };
+        let Some(packet_size) = usize::try_from(header.payload_size())
+            .ok()
+            .and_then(|payload| header_size.checked_add(payload))
+        else {
+            break;
+        };
+        if packet_size > bytes.len() {
+            break;
+        }
+        counts.push(header.frame_count());
+        bytes = &bytes[packet_size..];
+    }
+    counts
 }
 
 struct PcmComparison {
@@ -1780,10 +2348,12 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     match args.command {
         Command::Send {
-            target,
+            targets,
             duration_seconds,
             session_id,
             payload,
+            epoch_samples,
+            opus_bitrate,
             channels,
             group_channels,
             signal,
@@ -1791,12 +2361,21 @@ async fn main() -> Result<()> {
             group_id,
             repair_percent,
             min_repair_symbols,
+            pace,
+            lateness_journal,
+            lateness_journal_us,
+            realtime_priority,
+            pace_cpu,
+            mlock,
+            preroll_epochs,
         } => {
             let report = send(SendOptions {
-                target,
+                targets,
                 duration_seconds,
                 session_id,
                 payload_kind: payload,
+                epoch_samples,
+                opus_bitrate,
                 channels,
                 group_channels,
                 signal,
@@ -1804,6 +2383,15 @@ async fn main() -> Result<()> {
                 group_id,
                 repair_percent,
                 min_repair_symbols,
+                pace,
+                lateness_journal: lateness_journal.as_deref(),
+                lateness_journal_us,
+                hardening: PacerHardening {
+                    realtime_priority,
+                    pace_cpu,
+                    mlock,
+                    preroll_epochs,
+                },
             })
             .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1870,6 +2458,44 @@ async fn main() -> Result<()> {
             .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
+        Command::DecodeSoundkitOpus {
+            parts,
+            soundkit_opus_protection,
+            soundkit_key_file,
+            expected_opus_frame_samples,
+            decoded_pcm_output,
+        } => {
+            let options = OpusConsumerOptions {
+                first_sequence: 0,
+                decoded_pcm_output: decoded_pcm_output.as_deref(),
+                reference_pcm_s16le: None,
+                reference_leading_silence_frames: 0,
+                reference_start_offset_ms: 0,
+                reference_window_ms: 0,
+                expected_frame_samples: expected_opus_frame_samples,
+            };
+            let mut consumer = match (soundkit_opus_protection, soundkit_key_file.as_deref()) {
+                (SoundkitOpusProtection::Plain, None) => SoundKitOpusConsumer::plain(options)?,
+                (SoundkitOpusProtection::Encrypted, Some(key_file)) => {
+                    SoundKitOpusConsumer::from_key_file(key_file, options)?
+                }
+                (SoundkitOpusProtection::Plain, Some(_)) => {
+                    bail!("--soundkit-key-file decodes encrypted packets; drop it for plain protection")
+                }
+                (SoundkitOpusProtection::Encrypted, None) => {
+                    bail!("encrypted SoundKit Opus needs --soundkit-key-file")
+                }
+            };
+            for (sequence, path) in parts.iter().enumerate() {
+                let bytes = std::fs::read(path)
+                    .with_context(|| format!("read SoundKit Opus part {}", path.display()))?;
+                consumer
+                    .push_part(sequence as u64, &bytes)
+                    .with_context(|| format!("decode SoundKit Opus part {}", path.display()))?;
+            }
+            let report = consumer.finish()?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
         Command::ReceiveUdp {
             relay,
             bind,
@@ -1880,6 +2506,9 @@ async fn main() -> Result<()> {
             duration_seconds,
             deadline_ms,
             tail_seconds,
+            decode_soundkit_opus,
+            expected_opus_frame_samples,
+            decoded_pcm_output,
         } => {
             let report = timeout(
                 receive_command_timeout(session_id, duration_seconds, tail_seconds)?,
@@ -1893,6 +2522,9 @@ async fn main() -> Result<()> {
                     duration_seconds,
                     deadline_ms,
                     tail_seconds,
+                    decode_soundkit_opus,
+                    expected_opus_frame_samples,
+                    decoded_pcm_output: decoded_pcm_output.as_deref(),
                 }),
             )
             .await
@@ -1909,6 +2541,7 @@ async fn main() -> Result<()> {
             duration_seconds,
             deadline_ms,
             tail_seconds,
+            epoch_samples,
         } => {
             let report = timeout(
                 receive_command_timeout(session_id, duration_seconds, tail_seconds)?,
@@ -1922,6 +2555,7 @@ async fn main() -> Result<()> {
                     duration_seconds,
                     deadline_ms,
                     tail_seconds,
+                    epoch_samples,
                 }),
             )
             .await
@@ -1946,7 +2580,12 @@ async fn main() -> Result<()> {
             tail_seconds,
             expected_audio_codec,
             expected_pcm_channels,
+            soundkit_opus_protection,
+            object_sequence_origin,
+            abandon_after_ms,
             soundkit_key_file,
+            decode_soundkit_opus,
+            expected_opus_frame_samples,
             decoded_pcm_output,
             raw_part_output_dir,
             reference_pcm_s16le,
@@ -1974,7 +2613,12 @@ async fn main() -> Result<()> {
                     tail_seconds,
                     expected_audio_codec,
                     expected_pcm_channels,
+                    soundkit_opus_protection,
+                    object_sequence_origin,
+                    abandon_after_ms,
                     soundkit_key_file: soundkit_key_file.as_deref(),
+                    decode_soundkit_opus,
+                    expected_opus_frame_samples,
                     decoded_pcm_output: decoded_pcm_output.as_deref(),
                     raw_part_output_dir: raw_part_output_dir.as_deref(),
                     reference_pcm_s16le: reference_pcm_s16le.as_deref(),
@@ -1989,6 +2633,7 @@ async fn main() -> Result<()> {
                 || report.pcm_media_size_mismatches > 0
                 || report.opaque_flac_frame_mismatches > 0
                 || report.opus_media_packet_mismatches > 0
+                || report.fmp4_video_part_mismatches > 0
                 || report
                     .opus_consumer
                     .as_ref()
@@ -2026,6 +2671,9 @@ async fn main() -> Result<()> {
             arrival_seed,
             expected_audio_codec,
             expected_pcm_channels,
+            soundkit_opus_protection,
+            object_sequence_origin,
+            abandon_after_ms,
         } => {
             let report = load_hls(HlsLoadOptions {
                 edge,
@@ -2049,6 +2697,9 @@ async fn main() -> Result<()> {
                 arrival_seed,
                 expected_audio_codec,
                 expected_pcm_channels,
+                soundkit_opus_protection,
+                object_sequence_origin,
+                abandon_after_ms,
             })
             .await?;
             println!("{}", serde_json::to_string_pretty(&report)?);
@@ -2065,13 +2716,52 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// The interval in which a receiver listens and counts epochs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReceiveWindow {
+    /// First capture time that is counted.
+    start_ns: u64,
+    /// Capture times at or after this are not counted.
+    media_end_ns: u64,
+    /// The receiver stops listening here.
+    stop_ns: u64,
+}
+
+impl ReceiveWindow {
+    /// A listener counts `duration_seconds` of the session from the moment
+    /// it subscribes, or from the start of the session when it subscribes
+    /// before that. `--session-id` names the session and its clock; it is
+    /// not the start of the measurement.
+    fn new(session_id: u64, now_ns: u64, duration_seconds: u64, tail_seconds: u64) -> Self {
+        let start_ns = session_id.max(now_ns);
+        let media_end_ns = start_ns.saturating_add(duration_seconds.saturating_mul(1_000_000_000));
+        let stop_ns = media_end_ns.saturating_add(tail_seconds.saturating_mul(1_000_000_000));
+        Self {
+            start_ns,
+            media_end_ns,
+            stop_ns,
+        }
+    }
+
+    fn counts(&self, capture_ns: u64) -> bool {
+        capture_ns >= self.start_ns && capture_ns < self.media_end_ns
+    }
+
+    /// Whole seconds of capture time since the start of the window.
+    fn second_of(&self, capture_ns: u64) -> u64 {
+        capture_ns.saturating_sub(self.start_ns) / 1_000_000_000
+    }
+}
+
 fn receive_command_timeout(
     session_id: u64,
     duration_seconds: u64,
     tail_seconds: u64,
 ) -> Result<Duration> {
+    // A UDP or WebTransport listener counts from when it joins (see
+    // ReceiveWindow), so its deadline is too.
     receive_command_timeout_ms(
-        session_id,
+        session_id.max(now_unix_ns()?),
         duration_seconds.saturating_mul(1_000),
         tail_seconds,
     )
@@ -2135,10 +2825,12 @@ fn h3_preload_at_ns(session_id: u64, start_offset_ms: u64) -> u64 {
 }
 
 struct SendOptions<'a> {
-    target: SocketAddr,
+    targets: Vec<SocketAddr>,
     duration_seconds: u64,
     session_id: Option<u64>,
     payload_kind: ProbePayload,
+    epoch_samples: Option<u32>,
+    opus_bitrate: u32,
     channels: u16,
     group_channels: u16,
     signal: ProbeSignal,
@@ -2146,14 +2838,20 @@ struct SendOptions<'a> {
     group_id: u16,
     repair_percent: u32,
     min_repair_symbols: u32,
+    pace: SendPace,
+    lateness_journal: Option<&'a Path>,
+    lateness_journal_us: u64,
+    hardening: PacerHardening,
 }
 
 async fn send(options: SendOptions<'_>) -> Result<SendReport> {
     let SendOptions {
-        target,
+        targets,
         duration_seconds,
         session_id,
         payload_kind,
+        epoch_samples,
+        opus_bitrate,
         channels,
         group_channels,
         signal,
@@ -2161,106 +2859,587 @@ async fn send(options: SendOptions<'_>) -> Result<SendReport> {
         group_id,
         repair_percent,
         min_repair_symbols,
+        pace,
+        lateness_journal,
+        lateness_journal_us,
+        hardening,
     } = options;
     if duration_seconds == 0 {
         bail!("--duration-seconds must be positive");
     }
-    let group_plan = source_group_plan(group_id, channels, group_channels)?;
-    let pcm_source = PcmSource::new(signal, pcm_s24le_file, channels)?;
+    if targets.is_empty() {
+        bail!("the sender needs at least one --target");
+    }
+    if let Some(twice) = targets
+        .iter()
+        .enumerate()
+        .find_map(|(index, target)| targets[..index].contains(target).then_some(target))
+    {
+        bail!("--target {twice} is given twice: it would get every datagram twice");
+    }
+    let epoch_samples = payload_kind.epoch_samples(epoch_samples)?;
+    if let Some(note) = receiver_epoch_note(epoch_samples) {
+        eprintln!("{note}");
+    }
+    let epoch = EpochGeometry::new(epoch_samples);
+    if pace == SendPace::Tokio && epoch.duration_ns() < 1_000_000 {
+        bail!("--pace tokio needs epochs of at least 1 ms: tokio timers tick in milliseconds");
+    }
+    if pace == SendPace::Tokio && lateness_journal.is_some() {
+        bail!("--lateness-journal needs --pace precise: it follows the pacing thread");
+    }
+    if pace == SendPace::Tokio && hardening.pace_cpu.is_some() {
+        bail!("--pace-cpu needs --pace precise: --pace tokio has no pacing thread");
+    }
     let session_id = session_id.unwrap_or(now_unix_ns()?.saturating_add(1_000_000_000));
     let now_ns = now_unix_ns()?;
     if session_id.saturating_add(60_000_000_000) < now_ns {
         bail!("--session-id is too far in the past to be an origin clock");
     }
-    if session_id > now_ns {
-        sleep_until(TokioInstant::now() + Duration::from_nanos(session_id - now_ns)).await;
+    let source = EpochSourceOptions {
+        session_id,
+        payload_kind,
+        epoch_samples,
+        opus_bitrate,
+        channels,
+        group_channels,
+        signal,
+        pcm_s24le_file: pcm_s24le_file.map(Path::to_path_buf),
+        group_id,
+        repair_percent,
+        min_repair_symbols,
+    };
+    let epochs = epoch.epochs_in(duration_seconds);
+    // Freed memory stays in the heaps: the encoders' allocations of every
+    // epoch do not go back to the kernel and return as page faults.
+    if let Err(reason) = memory::tune_allocator() {
+        eprintln!("aep1-48k-probe: allocator thresholds as glibc sets them: {reason}");
+    }
+    // The journal's thread starts here, with normal scheduling, not from
+    // the pacing thread, whose SCHED_FIFO and CPU it would inherit.
+    let journal = lateness_journal
+        .map(|path| {
+            PacingJournal::create(path, lateness_journal_us).with_context(|| {
+                format!("failed to create the lateness journal {}", path.display())
+            })
+        })
+        .transpose()?;
+    let recorder = journal.as_ref().map(PacingJournal::recorder);
+    let started = Instant::now();
+    // A harness that stops the sender with SIGTERM (or SIGINT) still gets
+    // the report of the epochs that were sent.
+    let stop = stop_on_signal();
+    let outcome = match pace {
+        SendPace::Tokio => send_tokio_paced(source, &targets, epochs, &stop, &hardening).await,
+        SendPace::Precise => {
+            // The pacer owns an OS thread: a tokio timer fires on 1 ms ticks
+            // and shares its worker with the rest of the runtime.
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let pacer_stop = Arc::clone(&stop);
+            std::thread::Builder::new()
+                .name("aep1-pacer".into())
+                .spawn(move || {
+                    let outcome = send_precise_paced(
+                        source,
+                        &targets,
+                        epochs,
+                        &pacer_stop,
+                        &hardening,
+                        recorder.as_ref(),
+                    );
+                    // The journal ends when its last recorder is gone.
+                    drop(recorder);
+                    let _ = done_tx.send(outcome);
+                })
+                .context("failed to start the AEP1 pacing thread")?;
+            done_rx
+                .await
+                .context("the AEP1 pacing thread stopped without a result")
+                .and_then(|outcome| outcome)
+        }
+    };
+    // The journal is finished whatever the sender came to: a run that
+    // failed keeps the lines of the epochs it sent.
+    let lateness_journal = journal
+        .map(PacingJournal::finish)
+        .transpose()
+        .context("failed to write the lateness journal");
+    let SendOutcome {
+        encoder,
+        lateness: stats,
+        targets,
+        pacer,
+    } = outcome?;
+    let lateness_journal = lateness_journal?;
+    let stopped_by_signal = stop.load(AtomicOrdering::Acquire);
+    let epochs = stats.epochs;
+    let targets = targets
+        .into_iter()
+        .map(TargetCounts::report)
+        .collect::<Vec<_>>();
+    let target_errors = targets.iter().map(|target| target.errors).sum();
+
+    let pcm_reference_bytes = epochs
+        .saturating_mul(u64::from(epoch_samples))
+        .saturating_mul(u64::from(channels))
+        .saturating_mul(3);
+    Ok(SendReport {
+        schema: "needletail.aep1-48k-probe.send.v4",
+        lane: "source",
+        payload: payload_kind.as_str(),
+        signal: encoder.pcm_source.label(),
+        input_pcm_frames: encoder.pcm_source.input_frames(),
+        session_id,
+        group_id,
+        group_count: encoder.group_plan.len() as u16,
+        group_channels: effective_group_channels(payload_kind, group_channels),
+        group_ids: encoder
+            .group_plan
+            .iter()
+            .map(|group| group.group_id)
+            .collect(),
+        sample_rate: SAMPLE_RATE,
+        channels,
+        frame_count: epoch_samples,
+        epoch_samples,
+        epoch_duration_us: epoch.duration_ns() as f64 / 1_000.0,
+        duration_seconds,
+        epochs,
+        source_datagrams: encoder.source_datagrams,
+        repair_datagrams: encoder.repair_datagrams,
+        wire_bytes: encoder.wire_bytes,
+        targets,
+        target_errors,
+        lossless_payload_bytes: encoder.lossless_payload_bytes,
+        pcm_reference_bytes,
+        wire_overhead_ratio: encoder.wire_bytes as f64
+            / encoder.lossless_payload_bytes.max(1) as f64,
+        wire_to_pcm_ratio: encoder.wire_bytes as f64 / pcm_reference_bytes.max(1) as f64,
+        elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        stopped_by_signal,
+        pace: pace.as_str(),
+        spin_budget_us: epoch.spin_budget_ns() as f64 / 1_000.0,
+        send_lateness_ms: stats.first_datagram.summary(),
+        send_complete_lateness_ms: stats.last_datagram.summary(),
+        encode_ms: stats.encode.summary(),
+        realtime: pacer.realtime,
+        pinned: pacer.pinned,
+        memory_locked: pacer.memory_locked,
+        preroll_epochs: pacer.preroll_epochs,
+        lateness_journal,
+    })
+}
+
+/// How the sender waits for the instant each epoch leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum SendPace {
+    /// A dedicated OS thread sleeps to 300 µs before each absolute deadline
+    /// and spins the rest. A stall delays only the epochs it covers.
+    Precise,
+    /// A tokio interval in MissedTickBehavior::Delay: 1 ms timer ticks, and a
+    /// stall over 5 ms shifts every later epoch.
+    Tokio,
+}
+
+impl SendPace {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Precise => "precise",
+            Self::Tokio => "tokio",
+        }
+    }
+}
+
+/// The precise pacer sleeps until this long before a deadline and spins the
+/// rest, so that a late wake-up from the kernel does not make the epoch late.
+/// An epoch of under 1.2 ms spins a quarter of itself instead: a 300 µs spin
+/// is longer than a 250 µs epoch and would hold a core.
+const PRECISE_PACE_SPIN_NS: u64 = 300_000;
+
+/// The size of the epochs a sender makes, at the probe's 48 kHz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EpochGeometry {
+    samples: u32,
+}
+
+impl EpochGeometry {
+    fn new(samples: u32) -> Self {
+        Self {
+            samples: samples.max(1),
+        }
     }
 
-    let transport = MultichannelAudioTransportAdapter::udp(MAX_DATAGRAM_BYTES);
-    let mut fec = transport.prepare_fec_config(MultichannelAudioFecConfig::default());
-    let source_payload_budget = fec
-        .max_fragment_payload()
-        .context("invalid AEP1 geometry")?;
-    let max_pcm_bytes_per_group = group_plan
-        .iter()
-        .map(|group| usize::from(group.channel_count) * FRAME_COUNT as usize * 3)
-        .max()
-        .unwrap_or(0);
-    let source_symbols = max_pcm_bytes_per_group
-        .div_ceil(source_payload_budget)
-        .max(1);
-    let proportional = (source_symbols as u64)
-        .saturating_mul(u64::from(repair_percent.min(100)))
-        .div_ceil(100) as u32;
-    fec.repair_symbols = proportional.max(min_repair_symbols.max(1));
-    let mut sender = MultichannelAudioSender::new(MultichannelAudioSessionConfig {
-        fec,
-        ..MultichannelAudioSessionConfig::default()
-    });
-    let socket = UdpSocket::bind(if target.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })
-    .await?;
-    let mut flac_encoders = if matches!(payload_kind, ProbePayload::Flac) {
-        group_plan
-            .iter()
-            .map(|group| {
-                FlacFrameConfig::new(
-                    SAMPLE_RATE,
-                    group.channel_count,
-                    24,
-                    FRAME_COUNT,
-                    FlacProfile::Realtime,
-                )
-                .and_then(FlacFrameEncoder::new)
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    } else {
-        Vec::new()
-    };
-    let epochs = duration_seconds.saturating_mul(1_000) / 5;
-    let started = Instant::now();
-    let mut ticker = interval_at(TokioInstant::now(), FRAME_DURATION);
-    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut source_datagrams = 0_u64;
-    let mut repair_datagrams = 0_u64;
-    let mut wire_bytes = 0_u64;
-    let mut lossless_payload_bytes = 0_u64;
+    /// Nanoseconds from the session id to the start of epoch `epoch_id`'s
+    /// deadline: `epoch_id * samples / 48 kHz`, exact for any sample count.
+    fn offset_ns(self, epoch_id: u64) -> u64 {
+        let ns = u128::from(epoch_id) * u128::from(self.samples) * 1_000_000_000
+            / u128::from(SAMPLE_RATE);
+        u64::try_from(ns).unwrap_or(u64::MAX)
+    }
 
-    for epoch_id in 0..epochs {
-        ticker.tick().await;
-        let first_sample = epoch_id.saturating_mul(u64::from(FRAME_COUNT));
-        let mut payloads = Vec::with_capacity(group_plan.len());
-        for (index, group) in group_plan.iter().enumerate() {
-            let pcm =
-                pcm_source.group_s24le(first_sample, group.channel_start, group.channel_count);
-            let payload = match payload_kind {
-                ProbePayload::Flac => flac_encoders[index].encode_s24le(&pcm)?.payload,
-                ProbePayload::Pcm => pcm,
+    fn duration_ns(self) -> u64 {
+        self.offset_ns(1)
+    }
+
+    /// Whole epochs in `seconds`.
+    fn epochs_in(self, seconds: u64) -> u64 {
+        seconds.saturating_mul(u64::from(SAMPLE_RATE)) / u64::from(self.samples)
+    }
+
+    /// min(300 µs, epoch / 4).
+    fn spin_budget_ns(self) -> u64 {
+        PRECISE_PACE_SPIN_NS.min(self.duration_ns() / 4)
+    }
+}
+
+/// The Unix time at which epoch `epoch_id` leaves the sender.
+///
+/// Epoch k carries samples [N k, N (k + 1)) and its capture time, as the
+/// receivers count it, is `session_id + pts` = `session_id + k N / 48 kHz`.
+/// The harness passes a session id one epoch after the start of the audio
+/// loop, so this is the instant the last sample of the epoch has been
+/// spoken. The sender has always sent epoch k then (epoch 0 at the session
+/// id); only the epoch size and the precision change.
+fn epoch_deadline_ns(session_id: u64, epoch_id: u64, epoch: EpochGeometry) -> u64 {
+    session_id.saturating_add(epoch.offset_ns(epoch_id))
+}
+
+/// What the precise pacer does next, `now_ns` before a deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaceStep {
+    /// Sleep this long, then look again.
+    Sleep(Duration),
+    /// Close enough to spin.
+    Spin,
+    /// The deadline has come (or passed): send now.
+    Send,
+}
+
+fn pace_step(now_ns: u64, deadline_ns: u64, spin_ns: u64) -> PaceStep {
+    if now_ns >= deadline_ns {
+        PaceStep::Send
+    } else if deadline_ns - now_ns > spin_ns {
+        PaceStep::Sleep(Duration::from_nanos(deadline_ns - now_ns - spin_ns))
+    } else {
+        PaceStep::Spin
+    }
+}
+
+/// The longest sleep of a pacer between looks at its stop flag.
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// A flag that SIGTERM or SIGINT sets. The pacers stop at the next epoch
+/// and the sender prints the report of what it sent.
+fn stop_on_signal() -> Arc<AtomicBool> {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&stop);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            let Ok(mut terminate) = signal(SignalKind::terminate()) else {
+                return;
             };
-            lossless_payload_bytes = lossless_payload_bytes.saturating_add(payload.len() as u64);
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        flag.store(true, AtomicOrdering::Release);
+    });
+    stop
+}
+
+/// Block the calling thread until the Unix time reaches `deadline_ns`, and
+/// return the time at which it was seen to (at or after the deadline), or
+/// `None` when `stop` was set first. It sleeps until `spin_ns` before the
+/// deadline and spins the rest.
+fn wait_until_unix_ns(deadline_ns: u64, spin_ns: u64, stop: &AtomicBool) -> Result<Option<u64>> {
+    loop {
+        if stop.load(AtomicOrdering::Acquire) {
+            return Ok(None);
+        }
+        let now_ns = now_unix_ns()?;
+        match pace_step(now_ns, deadline_ns, spin_ns) {
+            PaceStep::Send => return Ok(Some(now_ns)),
+            PaceStep::Sleep(duration) => std::thread::sleep(duration.min(STOP_POLL)),
+            PaceStep::Spin => std::hint::spin_loop(),
+        }
+    }
+}
+
+/// Durations of every epoch in a bounded uniform reservoir, with the exact
+/// count and maximum: a long run of 4,000 epochs a second would otherwise
+/// keep gigabytes of them.
+struct EpochDurations {
+    samples: BoundedLatencySamples,
+    max_ns: u64,
+}
+
+impl Default for EpochDurations {
+    fn default() -> Self {
+        Self {
+            samples: BoundedLatencySamples::new(),
+            max_ns: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for EpochDurations {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EpochDurations")
+            .field("count", &self.samples.observations)
+            .field("max_ns", &self.max_ns)
+            .finish()
+    }
+}
+
+impl EpochDurations {
+    fn record(&mut self, value_ns: u64) {
+        self.max_ns = self.max_ns.max(value_ns);
+        self.samples.record(value_ns);
+    }
+
+    fn count(&self) -> usize {
+        self.samples.observations
+    }
+
+    #[cfg(test)]
+    fn values_ns(&self) -> &[u64] {
+        &self.samples.values_ns
+    }
+
+    fn summary(self) -> Percentiles {
+        let max_ns = self.max_ns;
+        let mut summary = self.samples.summary();
+        if summary.count > 0 {
+            summary.max = max_ns as f64 / 1_000_000.0;
+        }
+        summary
+    }
+}
+
+/// How late each epoch left, against its absolute deadline.
+#[derive(Debug, Default)]
+struct SendLateness {
+    /// Epochs sent.
+    epochs: u64,
+    /// First datagram of the epoch handed to the kernel.
+    first_datagram: EpochDurations,
+    /// Last datagram of the epoch handed to the kernel.
+    last_datagram: EpochDurations,
+    /// Time to make the datagrams of the epoch (codec, framing, RaptorQ).
+    encode: EpochDurations,
+}
+
+impl SendLateness {
+    fn record(&mut self, deadline_ns: u64, first_sent_ns: u64, last_sent_ns: u64) {
+        self.epochs = self.epochs.saturating_add(1);
+        self.first_datagram
+            .record(first_sent_ns.saturating_sub(deadline_ns));
+        self.last_datagram
+            .record(last_sent_ns.saturating_sub(deadline_ns));
+    }
+}
+
+struct EpochSourceOptions {
+    session_id: u64,
+    payload_kind: ProbePayload,
+    epoch_samples: u32,
+    /// Opus bitrate (CBR), bits per second.
+    opus_bitrate: u32,
+    channels: u16,
+    group_channels: u16,
+    signal: ProbeSignal,
+    pcm_s24le_file: Option<PathBuf>,
+    group_id: u16,
+    repair_percent: u32,
+    min_repair_symbols: u32,
+}
+
+/// Makes the AEP1 datagrams of each epoch and counts what was sent.
+struct EpochEncoder {
+    session_id: u64,
+    payload_kind: ProbePayload,
+    epoch_samples: u32,
+    group_plan: Vec<SourceGroupPlan>,
+    pcm_source: PcmSource,
+    transport: MultichannelAudioTransportAdapter,
+    sender: MultichannelAudioSender,
+    flac_encoders: Vec<FlacFrameEncoder>,
+    /// One CELT encoder per group, as each DAW track has its own.
+    opus_encoders: Vec<OpusEncoder>,
+    opus_pcm: Vec<i16>,
+    opus_packet: Vec<u8>,
+    source_datagrams: u64,
+    repair_datagrams: u64,
+    wire_bytes: u64,
+    lossless_payload_bytes: u64,
+}
+
+impl EpochEncoder {
+    /// The stream's encoder: the PCM file, if any, is read whole here.
+    fn new(options: &EpochSourceOptions) -> Result<Self> {
+        let pcm_source = PcmSource::new(
+            options.signal,
+            options.pcm_s24le_file.as_deref(),
+            options.channels,
+        )?;
+        Self::with_source(options, pcm_source)
+    }
+
+    /// An encoder over PCM that is already in memory.
+    fn with_source(options: &EpochSourceOptions, pcm_source: PcmSource) -> Result<Self> {
+        let epoch_samples = options
+            .payload_kind
+            .epoch_samples(Some(options.epoch_samples))?;
+        let group_plan = source_group_plan(
+            options.group_id,
+            options.channels,
+            effective_group_channels(options.payload_kind, options.group_channels),
+        )?;
+        let transport = MultichannelAudioTransportAdapter::udp(MAX_DATAGRAM_BYTES);
+        let mut fec = transport.prepare_fec_config(MultichannelAudioFecConfig::default());
+        let source_payload_budget = fec
+            .max_fragment_payload()
+            .context("invalid AEP1 geometry")?;
+        let max_pcm_bytes_per_group = group_plan
+            .iter()
+            .map(|group| usize::from(group.channel_count) * epoch_samples as usize * 3)
+            .max()
+            .unwrap_or(0);
+        let source_symbols = max_pcm_bytes_per_group
+            .div_ceil(source_payload_budget)
+            .max(1);
+        let proportional = (source_symbols as u64)
+            .saturating_mul(u64::from(options.repair_percent.min(100)))
+            .div_ceil(100) as u32;
+        fec.repair_symbols = proportional.max(options.min_repair_symbols.max(1));
+        let sender = MultichannelAudioSender::new(MultichannelAudioSessionConfig {
+            fec,
+            ..MultichannelAudioSessionConfig::default()
+        });
+        let flac_encoders = if matches!(options.payload_kind, ProbePayload::Flac) {
+            group_plan
+                .iter()
+                .map(|group| {
+                    FlacFrameConfig::new(
+                        SAMPLE_RATE,
+                        group.channel_count,
+                        24,
+                        epoch_samples,
+                        FlacProfile::Realtime,
+                    )
+                    .and_then(FlacFrameEncoder::new)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
+        let opus_encoders = if options.payload_kind == ProbePayload::Opus {
+            group_plan
+                .iter()
+                .map(|group| {
+                    // CELT only: Opus Custom (signalling byte on, the
+                    // lane's) for 48, 64 and 72 samples, standard Opus from
+                    // 120.
+                    new_lane_opus_encoder(
+                        SAMPLE_RATE,
+                        u32::from(group.channel_count),
+                        epoch_samples,
+                        options.opus_bitrate,
+                    )
+                    .map_err(|error| anyhow::anyhow!("Opus encoder: {error}"))
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            session_id: options.session_id,
+            payload_kind: options.payload_kind,
+            epoch_samples,
+            group_plan,
+            pcm_source,
+            transport,
+            sender,
+            flac_encoders,
+            opus_encoders,
+            opus_pcm: Vec::new(),
+            opus_packet: vec![0; 4_000],
+            source_datagrams: 0,
+            repair_datagrams: 0,
+            wire_bytes: 0,
+            lossless_payload_bytes: 0,
+        })
+    }
+
+    /// One CELT frame of a group's 24-bit PCM, coded from its top 16 bits
+    /// as the DAW source codes its tracks.
+    fn encode_opus(&mut self, index: usize, pcm_s24le: &[u8]) -> Result<Vec<u8>> {
+        self.opus_pcm.clear();
+        self.opus_pcm.extend(
+            pcm_s24le
+                .chunks_exact(3)
+                .map(|sample| i16::from_le_bytes([sample[1], sample[2]])),
+        );
+        let len = self.opus_encoders[index]
+            .encode_i16(&self.opus_pcm, &mut self.opus_packet)
+            .map_err(|error| anyhow::anyhow!("Opus encode: {error}"))?;
+        Ok(self.opus_packet[..len].to_vec())
+    }
+
+    /// The datagrams of one epoch, in send order.
+    fn encode(&mut self, epoch_id: u64) -> Result<Vec<(Bytes, bool)>> {
+        let frame_count = self.epoch_samples;
+        let first_sample = epoch_id.saturating_mul(u64::from(frame_count));
+        let mut payloads = Vec::with_capacity(self.group_plan.len());
+        for index in 0..self.group_plan.len() {
+            let group = self.group_plan[index];
+            let pcm = self.pcm_source.group_s24le(
+                first_sample,
+                frame_count,
+                group.channel_start,
+                group.channel_count,
+            );
+            let payload = match self.payload_kind {
+                ProbePayload::Flac => self.flac_encoders[index].encode_s24le(&pcm)?.payload,
+                ProbePayload::Pcm => pcm,
+                ProbePayload::Opus => self.encode_opus(index, &pcm)?,
+            };
+            self.lossless_payload_bytes = self
+                .lossless_payload_bytes
+                .saturating_add(payload.len() as u64);
             payloads.push(payload);
         }
-        let framed_payloads = group_plan
+        let payload_kind = self.payload_kind;
+        let framed_payloads = self
+            .group_plan
             .iter()
             .zip(payloads.iter())
             .map(|(group, payload)| {
-                let encoding = match payload_kind {
-                    ProbePayload::Flac => EncodingFlag::FLAC,
-                    ProbePayload::Pcm => EncodingFlag::PCMSigned,
+                // Opus is framed as the DAW source frames it: no bit depth,
+                // a packet id, no pts.
+                let (encoding, bits_per_sample, id) = match payload_kind {
+                    ProbePayload::Flac => (EncodingFlag::FLAC, 24, None),
+                    ProbePayload::Pcm => (EncodingFlag::PCMSigned, 24, None),
+                    ProbePayload::Opus => (EncodingFlag::Opus, 0, Some(epoch_id)),
                 };
                 let header = FrameHeaderV2::new(
                     encoding,
                     u32::try_from(payload.len()).expect("probe payload fits the v2 wire header"),
-                    FRAME_COUNT,
+                    frame_count,
                     SAMPLE_RATE,
                     u8::try_from(group.channel_count)
                         .expect("probe groups are limited to eight channels"),
-                    24,
+                    bits_per_sample,
                     frame_header::Endianness::LittleEndian,
-                    None,
+                    id,
                     None,
                     None,
                 )
@@ -2275,7 +3454,8 @@ async fn send(options: SendOptions<'_>) -> Result<SendReport> {
                 framed
             })
             .collect::<Vec<_>>();
-        let groups = group_plan
+        let groups = self
+            .group_plan
             .iter()
             .zip(framed_payloads.iter())
             .map(|(group, framed)| MultichannelAudioGroup {
@@ -2288,64 +3468,447 @@ async fn send(options: SendOptions<'_>) -> Result<SendReport> {
                 payload: framed,
             })
             .collect::<Vec<_>>();
-        let encoded = sender.encode_epoch(MultichannelAudioEpoch {
-            session_id,
+        let encoded = self.sender.encode_epoch(MultichannelAudioEpoch {
+            session_id: self.session_id,
             config_generation: 1,
             epoch_id,
-            pts_samples: epoch_id.saturating_mul(u64::from(FRAME_COUNT)),
+            pts_samples: first_sample,
             sample_rate: SAMPLE_RATE,
-            frame_count: FRAME_COUNT,
+            frame_count,
             groups: &groups,
         })?;
-        let wrapped = transport.wrap_epoch(encoded)?;
-        for datagram in wrapped.datagrams {
-            let sent = socket.send_to(&datagram.payload, target).await?;
-            if sent != datagram.payload.len() {
-                bail!(
-                    "partial AEP1 datagram send: {sent} of {}",
-                    datagram.payload.len()
+        let wrapped = self.transport.wrap_epoch(encoded)?;
+        Ok(wrapped
+            .datagrams
+            .into_iter()
+            .map(|datagram| {
+                let source = matches!(
+                    datagram.role,
+                    raptorq_datagram_fec::MultichannelAudioDatagramRole::Source { .. }
                 );
+                (datagram.payload, source)
+            })
+            .collect())
+    }
+
+    /// Count one datagram of the stream, once however many targets get it.
+    fn count_datagram(&mut self, bytes: usize, source: bool) {
+        self.wire_bytes = self.wire_bytes.saturating_add(bytes as u64);
+        if source {
+            self.source_datagrams = self.source_datagrams.saturating_add(1);
+        } else {
+            self.repair_datagrams = self.repair_datagrams.saturating_add(1);
+        }
+    }
+}
+
+/// Channels in each AEP1 group: at most eight (a FLAC rendition), and at
+/// most two for Opus, one packet per group.
+fn effective_group_channels(payload_kind: ProbePayload, group_channels: u16) -> u16 {
+    let group_channels = group_channels.min(FLAC_MAX_CHANNELS);
+    match payload_kind {
+        ProbePayload::Opus => group_channels.min(OPUS_MAX_GROUP_CHANNELS),
+        ProbePayload::Flac | ProbePayload::Pcm => group_channels,
+    }
+}
+
+/// What one target of the sender was sent, and what the kernel refused.
+#[derive(Debug)]
+struct TargetCounts {
+    target: SocketAddr,
+    /// Datagrams handed to the kernel, and their bytes.
+    datagrams: u64,
+    wire_bytes: u64,
+    /// Sends that failed.
+    errors: u64,
+    last_error: Option<io::Error>,
+}
+
+/// What to do after a send to a target was booked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterSend {
+    /// On to the next target.
+    Next,
+    /// Send the same datagram to the same target once more.
+    Again,
+}
+
+impl TargetCounts {
+    fn new(target: SocketAddr) -> Self {
+        Self {
+            target,
+            datagrams: 0,
+            wire_bytes: 0,
+            errors: 0,
+            last_error: None,
+        }
+    }
+
+    /// Book the result of sending a datagram of `expected` bytes to the
+    /// target. A failure is counted and never ends the run: the other
+    /// targets get the datagram, and this one gets the next.
+    ///
+    /// On a connected UDP socket an ICMP error about an earlier datagram
+    /// (port unreachable: `ECONNREFUSED`; host or network unreachable,
+    /// unknown or prohibited: `EHOSTUNREACH`, `ENETUNREACH`, `EHOSTDOWN`,
+    /// `ENONET`) is returned by the next send, and the datagram of that
+    /// call is not sent. The first such failure of a datagram asks for one
+    /// more send, so that a target that has just come back misses nothing
+    /// because of a report about the time it was away. A second failure is
+    /// booked as it is.
+    fn book(&mut self, result: io::Result<usize>, expected: usize, first_try: bool) -> AfterSend {
+        match result {
+            Ok(sent) if sent == expected => {
+                self.datagrams = self.datagrams.saturating_add(1);
+                self.wire_bytes = self.wire_bytes.saturating_add(sent as u64);
+                AfterSend::Next
             }
-            wire_bytes = wire_bytes.saturating_add(sent as u64);
-            match datagram.role {
-                raptorq_datagram_fec::MultichannelAudioDatagramRole::Source { .. } => {
-                    source_datagrams = source_datagrams.saturating_add(1)
-                }
-                raptorq_datagram_fec::MultichannelAudioDatagramRole::Repair { .. } => {
-                    repair_datagrams = repair_datagrams.saturating_add(1)
+            Ok(sent) => {
+                self.errors = self.errors.saturating_add(1);
+                self.last_error = Some(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    format!("partial AEP1 datagram send: {sent} of {expected}"),
+                ));
+                AfterSend::Next
+            }
+            Err(error) => {
+                self.errors = self.errors.saturating_add(1);
+                let again = first_try && reports_an_earlier_datagram(&error);
+                self.last_error = Some(error);
+                if again {
+                    AfterSend::Again
+                } else {
+                    AfterSend::Next
                 }
             }
         }
     }
 
-    let pcm_reference_bytes = epochs
-        .saturating_mul(u64::from(FRAME_COUNT))
-        .saturating_mul(u64::from(channels))
-        .saturating_mul(3);
-    Ok(SendReport {
-        schema: "needletail.aep1-48k-probe.send.v3",
-        lane: "source",
-        payload: payload_kind.as_str(),
-        signal: pcm_source.label(),
-        input_pcm_frames: pcm_source.input_frames(),
-        session_id,
-        group_id,
-        group_count: group_plan.len() as u16,
-        group_channels: group_channels.min(FLAC_MAX_CHANNELS),
-        group_ids: group_plan.iter().map(|group| group.group_id).collect(),
-        sample_rate: SAMPLE_RATE,
-        channels,
-        frame_count: FRAME_COUNT,
-        duration_seconds,
-        epochs,
-        source_datagrams,
-        repair_datagrams,
-        wire_bytes,
-        lossless_payload_bytes,
-        pcm_reference_bytes,
-        wire_overhead_ratio: wire_bytes as f64 / lossless_payload_bytes.max(1) as f64,
-        wire_to_pcm_ratio: wire_bytes as f64 / pcm_reference_bytes.max(1) as f64,
-        elapsed_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+    fn report(self) -> TargetReport {
+        TargetReport {
+            target: self.target,
+            datagrams: self.datagrams,
+            wire_bytes: self.wire_bytes,
+            errors: self.errors,
+            last_error: self.last_error.map(|error| error.to_string()),
+        }
+    }
+}
+
+/// Whether a send failed only because the socket held an ICMP error about
+/// an earlier datagram (see [`TargetCounts::book`]).
+fn reports_an_earlier_datagram(error: &io::Error) -> bool {
+    match error.raw_os_error() {
+        Some(
+            libc::ECONNREFUSED
+            | libc::EHOSTUNREACH
+            | libc::ENETUNREACH
+            | libc::EHOSTDOWN,
+        ) => true,
+        #[cfg(target_os = "linux")]
+        Some(libc::ENONET) => true,
+        _ => false,
+    }
+}
+
+/// The address a sender's socket binds to reach `target`.
+fn sender_bind_address(target: SocketAddr) -> SocketAddr {
+    if target.is_ipv4() {
+        SocketAddr::from(([0, 0, 0, 0], 0))
+    } else {
+        SocketAddr::from(([0_u16; 8], 0))
+    }
+}
+
+/// What a sender did: its encoder (with the stream's counts), how late the
+/// epochs left, what each target was sent, and what the pacer got of its
+/// scheduling and memory settings.
+struct SendOutcome {
+    encoder: EpochEncoder,
+    lateness: SendLateness,
+    targets: Vec<TargetCounts>,
+    pacer: PacerOutcome,
+}
+
+/// What the sender does for its own scheduling and memory, so that an
+/// epoch is not late because of the sender's host: all of it best effort.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PacerHardening {
+    /// SCHED_FIFO priority of the pacing thread (0: normal scheduling).
+    realtime_priority: u8,
+    /// The CPU the pacing thread is pinned to.
+    pace_cpu: Option<usize>,
+    /// mlockall once the PCM file and the encoders exist.
+    mlock: bool,
+    /// Epochs a scratch encoder makes before epoch 0.
+    preroll_epochs: u64,
+}
+
+/// What the pacer got of [`PacerHardening`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct PacerOutcome {
+    realtime: bool,
+    pinned: Option<usize>,
+    memory_locked: bool,
+    preroll_epochs: u64,
+}
+
+impl PacerHardening {
+    /// Give the calling thread, the pacer, SCHED_FIFO and its CPU; one
+    /// line says what it got.
+    fn make_current_thread_the_pacer(&self, outcome: &mut PacerOutcome) {
+        if self.realtime_priority == 0 && self.pace_cpu.is_none() {
+            return;
+        }
+        let got = av_contrib::class_lanes::make_current_thread_realtime(
+            self.pace_cpu,
+            self.realtime_priority,
+        );
+        outcome.realtime = got.fifo_priority.is_some();
+        outcome.pinned = got.pinned_cpu;
+        let scheduling = got
+            .fifo_priority
+            .map_or("normal scheduling".to_owned(), |priority| {
+                format!("SCHED_FIFO {priority}")
+            });
+        let cpu = got
+            .pinned_cpu
+            .map_or(String::new(), |cpu| format!(", pinned to CPU {cpu}"));
+        let refused = if got.refused.is_empty() {
+            String::new()
+        } else {
+            format!(" (refused: {})", got.refused.join("; "))
+        };
+        eprintln!("aep1-48k-probe: pacing thread: {scheduling}{cpu}{refused}");
+    }
+
+    /// Lock the process's memory, now that the PCM file and the encoders
+    /// exist; one line says whether it is.
+    fn lock_memory(&self, outcome: &mut PacerOutcome) {
+        if !self.mlock {
+            return;
+        }
+        match memory::lock_all() {
+            Ok(()) => {
+                outcome.memory_locked = true;
+                eprintln!("aep1-48k-probe: memory locked (mlockall, now and for later mappings)");
+            }
+            Err(reason) => eprintln!("aep1-48k-probe: memory not locked: {reason}"),
+        }
+    }
+}
+
+/// The preroll stops this long before the session starts: epoch 0 is not
+/// made late by the warm-up meant to keep it on time.
+const PREROLL_MARGIN_NS: u64 = 20_000_000;
+
+/// Run a scratch encoder over the first `epochs` epochs of the stream and
+/// drop it: the codec's code and tables, the allocator's heaps and the PCM
+/// are in memory and in the caches before epoch 0. The scratch encoder
+/// reads the stream's own PCM (`source`, shared, not read again), and the
+/// stream's encoder is not touched, so its bytes are what they would have
+/// been. Returns the epochs made: fewer when the session is about to
+/// start, or on `stop`.
+fn preroll(
+    options: &EpochSourceOptions,
+    source: &PcmSource,
+    epochs: u64,
+    stop: &AtomicBool,
+) -> Result<u64> {
+    let session_is_near =
+        |now_ns: u64| now_ns.saturating_add(PREROLL_MARGIN_NS) >= options.session_id;
+    if epochs == 0 || session_is_near(now_unix_ns()?) {
+        return Ok(0);
+    }
+    let mut scratch = EpochEncoder::with_source(options, source.clone())?;
+    let mut made = 0;
+    for epoch_id in 0..epochs {
+        if stop.load(AtomicOrdering::Acquire) || session_is_near(now_unix_ns()?) {
+            break;
+        }
+        scratch.encode(epoch_id)?;
+        made += 1;
+    }
+    Ok(made)
+}
+
+/// The sender as it was: a tokio interval from the session id. The source
+/// (the PCM file is read whole) and the sockets are made before the wait for
+/// the session id, as they were, so that only the pacing differs from
+/// `--pace precise`.
+async fn send_tokio_paced(
+    options: EpochSourceOptions,
+    targets: &[SocketAddr],
+    epochs: u64,
+    stop: &AtomicBool,
+    hardening: &PacerHardening,
+) -> Result<SendOutcome> {
+    let session_id = options.session_id;
+    let epoch = EpochGeometry::new(options.epoch_samples);
+    let mut encoder = EpochEncoder::new(&options)?;
+    // No pacing thread here to schedule or pin: the memory only.
+    let mut pacer = PacerOutcome::default();
+    hardening.lock_memory(&mut pacer);
+    pacer.preroll_epochs = preroll(
+        &options,
+        &encoder.pcm_source,
+        hardening.preroll_epochs,
+        stop,
+    )?;
+    // One connected socket per target: the kernel reports a target's
+    // failure to that target's socket only.
+    let mut lanes = Vec::with_capacity(targets.len());
+    for target in targets {
+        let socket = UdpSocket::bind(sender_bind_address(*target)).await?;
+        socket
+            .connect(target)
+            .await
+            .with_context(|| format!("no way to send to --target {target}"))?;
+        lanes.push((socket, TargetCounts::new(*target)));
+    }
+    let mut lateness = SendLateness::default();
+    loop {
+        let now_ns = now_unix_ns()?;
+        if session_id <= now_ns || stop.load(AtomicOrdering::Acquire) {
+            break;
+        }
+        let wait = Duration::from_nanos(session_id - now_ns).min(STOP_POLL);
+        sleep_until(TokioInstant::now() + wait).await;
+    }
+    let mut ticker = interval_at(
+        TokioInstant::now(),
+        Duration::from_nanos(epoch.duration_ns()),
+    );
+    ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    for epoch_id in 0..epochs {
+        ticker.tick().await;
+        if stop.load(AtomicOrdering::Acquire) {
+            break;
+        }
+        let encode_started = Instant::now();
+        let datagrams = encoder.encode(epoch_id)?;
+        lateness
+            .encode
+            .record(encode_started.elapsed().as_nanos() as u64);
+        let mut first_sent_ns = None;
+        let mut last_sent_ns = 0;
+        for (payload, source) in datagrams {
+            for (socket, counts) in &mut lanes {
+                let mut first_try = true;
+                loop {
+                    let result = socket.send(&payload).await;
+                    if counts.book(result, payload.len(), first_try) == AfterSend::Next {
+                        break;
+                    }
+                    first_try = false;
+                }
+                last_sent_ns = now_unix_ns()?;
+                first_sent_ns.get_or_insert(last_sent_ns);
+            }
+            encoder.count_datagram(payload.len(), source);
+        }
+        lateness.record(
+            epoch_deadline_ns(session_id, epoch_id, epoch),
+            first_sent_ns.unwrap_or(last_sent_ns),
+            last_sent_ns,
+        );
+    }
+    Ok(SendOutcome {
+        encoder,
+        lateness,
+        targets: lanes.into_iter().map(|(_, counts)| counts).collect(),
+        pacer,
+    })
+}
+
+/// The sender on absolute wall-clock deadlines: epoch k leaves at
+/// `epoch_deadline_ns(session_id, k, epoch)` whatever happened to epoch
+/// k - 1. Each datagram goes to every target, in order, before the next.
+///
+/// The calling thread is the pacer: it takes the scheduling of `hardening`
+/// first (so the encoder's memory is first touched on its CPU), and every
+/// epoch's timing goes to `journal` without waiting for it.
+fn send_precise_paced(
+    options: EpochSourceOptions,
+    targets: &[SocketAddr],
+    epochs: u64,
+    stop: &AtomicBool,
+    hardening: &PacerHardening,
+    journal: Option<&PacingRecorder>,
+) -> Result<SendOutcome> {
+    let session_id = options.session_id;
+    let epoch = EpochGeometry::new(options.epoch_samples);
+    let spin_ns = epoch.spin_budget_ns();
+    let mut pacer = PacerOutcome::default();
+    hardening.make_current_thread_the_pacer(&mut pacer);
+    if let Some(journal) = journal {
+        journal.attach_current_thread();
+    }
+    let mut encoder = EpochEncoder::new(&options)?;
+    // One connected socket per target: the kernel reports a target's
+    // failure to that target's socket only.
+    let mut lanes = Vec::with_capacity(targets.len());
+    for target in targets {
+        let socket = std::net::UdpSocket::bind(sender_bind_address(*target))?;
+        socket
+            .connect(target)
+            .with_context(|| format!("no way to send to --target {target}"))?;
+        lanes.push((socket, TargetCounts::new(*target)));
+    }
+    hardening.lock_memory(&mut pacer);
+    pacer.preroll_epochs = preroll(
+        &options,
+        &encoder.pcm_source,
+        hardening.preroll_epochs,
+        stop,
+    )?;
+    let mut lateness = SendLateness::default();
+    for epoch_id in 0..epochs {
+        let deadline_ns = epoch_deadline_ns(session_id, epoch_id, epoch);
+        let Some(woke_ns) = wait_until_unix_ns(deadline_ns, spin_ns, stop)? else {
+            break;
+        };
+        // The epoch is encoded when its last sample has been spoken, as a
+        // live source would, so the encode is part of the measured lateness.
+        let encode_started = Instant::now();
+        let datagrams = encoder.encode(epoch_id)?;
+        let encode_ns = encode_started.elapsed().as_nanos() as u64;
+        lateness.encode.record(encode_ns);
+        let mut first_sent_ns = None;
+        let mut last_sent_ns = 0;
+        for (payload, source) in datagrams {
+            for (socket, counts) in &mut lanes {
+                let mut first_try = true;
+                loop {
+                    let result = socket.send(&payload);
+                    if counts.book(result, payload.len(), first_try) == AfterSend::Next {
+                        break;
+                    }
+                    first_try = false;
+                }
+                last_sent_ns = now_unix_ns()?;
+                first_sent_ns.get_or_insert(last_sent_ns);
+            }
+            encoder.count_datagram(payload.len(), source);
+        }
+        let first_sent_ns = first_sent_ns.unwrap_or(last_sent_ns);
+        lateness.record(deadline_ns, first_sent_ns, last_sent_ns);
+        if let Some(journal) = journal {
+            journal.record(EpochTiming {
+                epoch: epoch_id,
+                deadline_ns,
+                woke_ns,
+                encode_ns,
+                first_sent_ns,
+                last_sent_ns,
+            });
+        }
+    }
+    Ok(SendOutcome {
+        encoder,
+        lateness,
+        targets: lanes.into_iter().map(|(_, counts)| counts).collect(),
+        pacer,
     })
 }
 
@@ -2417,8 +3980,39 @@ async fn receive_udp(options: UdpReceiveOptions<'_>) -> Result<UdpReceiveOutput>
         duration_seconds,
         deadline_ms,
         tail_seconds,
+        decode_soundkit_opus,
+        expected_opus_frame_samples,
+        decoded_pcm_output,
     } = options;
     let group_ids = receive_group_ids(group_id, group_count)?;
+    if decoded_pcm_output.is_some() && group_count != 1 {
+        bail!("--decoded-pcm-output takes one group");
+    }
+    let decode_opus = decode_soundkit_opus || decoded_pcm_output.is_some();
+    // Per group: the Opus frame sizes seen, and the consumer that decodes
+    // the group's plain SoundKit Opus epochs in arrival order.
+    let mut opus_states = group_ids
+        .iter()
+        .map(|_| {
+            let consumer = decode_opus
+                .then(|| {
+                    SoundKitOpusConsumer::plain(OpusConsumerOptions {
+                        first_sequence: 0,
+                        decoded_pcm_output,
+                        reference_pcm_s16le: None,
+                        reference_leading_silence_frames: 0,
+                        reference_start_offset_ms: 0,
+                        reference_window_ms: 0,
+                        expected_frame_samples: expected_opus_frame_samples,
+                    })
+                })
+                .transpose()?;
+            Ok((
+                OpusFrameObservation::new(expected_opus_frame_samples),
+                consumer,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let default_bind = if relay.is_ipv4() {
         "0.0.0.0:0"
     } else {
@@ -2438,8 +4032,8 @@ async fn receive_udp(options: UdpReceiveOptions<'_>) -> Result<UdpReceiveOutput>
 
     let transport = MultichannelAudioTransportAdapter::udp(65_535);
     let mut receiver = MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default());
-    let stop_ns =
-        session_id.saturating_add(duration_seconds.saturating_add(tail_seconds) * 1_000_000_000);
+    let window = ReceiveWindow::new(session_id, now_unix_ns()?, duration_seconds, tail_seconds);
+    let stop_ns = window.stop_ns;
     let refresh = Duration::from_secs(5);
     let mut next_refresh = TokioInstant::now() + refresh;
     let mut format_states = group_ids
@@ -2474,11 +4068,23 @@ async fn receive_udp(options: UdpReceiveOptions<'_>) -> Result<UdpReceiveOutput>
                     if group.session_id != session_id {
                         continue;
                     }
-                    if let Some((_, format_state)) = format_states
-                        .iter_mut()
-                        .find(|(observed_group_id, _)| *observed_group_id == group.group_id)
+                    if let Some(index) = format_states
+                        .iter()
+                        .position(|(observed_group_id, _)| *observed_group_id == group.group_id)
                     {
-                        format_state.observe(&group, arrival_ns, deadline_ms);
+                        format_states[index]
+                            .1
+                            .observe(&group, arrival_ns, deadline_ms, &window);
+                        if group.flags & AUDIO_GROUP_FLAG_ERASURE == 0
+                            && ReceiveAudioFormat::from_soundkit_v2_payload(&group.payload)
+                                == Some(ReceiveAudioFormat::Opus)
+                        {
+                            let (frames, consumer) = &mut opus_states[index];
+                            frames.observe(HlsAudioCodec::SoundkitOpus, &group.payload);
+                            if let Some(consumer) = consumer.as_mut() {
+                                consumer.decode_part(&group.payload)?;
+                            }
+                        }
                     }
                 }
             }
@@ -2495,91 +4101,100 @@ async fn receive_udp(options: UdpReceiveOptions<'_>) -> Result<UdpReceiveOutput>
     let has_shared_transport_envelope = group_count > 1;
     let reports = format_states
         .into_iter()
-        .map(|(group_id, mut format_state)| {
-            let selected_formats = format_state.formats.len() as u64;
-            let expected_epochs = duration_seconds
-                .saturating_mul(1_000)
-                .saturating_div(5)
-                .saturating_mul(selected_formats);
-            let expected_pcm_frames = duration_seconds
-                .saturating_mul(u64::from(SAMPLE_RATE))
-                .saturating_mul(selected_formats);
-            let received_epochs = format_state.selected_epoch_count();
-            let latency_ms = percentiles_ms(std::mem::take(&mut format_state.latencies_ns));
-            let latency_time_series =
-                format_state.finish_latency_time_series(session_id, duration_seconds);
-            ReceiveReport {
-                schema: "needletail.aep1-48k-probe.receive.v2",
-                lane: "native_udp_fec",
-                session_id,
-                group_id,
-                formats: format_state.formats,
-                sample_rate: SAMPLE_RATE,
-                duration_seconds,
-                expected_epochs,
-                received_epochs,
-                missing_epochs: expected_epochs.saturating_sub(received_epochs),
-                deadline_ms,
-                deadline_misses: format_state.deadline_misses,
-                transport_counter_scope: if has_shared_transport_envelope {
-                    "multigroup_envelope"
-                } else {
-                    "report"
-                },
-                datagrams_received: if has_shared_transport_envelope {
-                    0
-                } else {
-                    stats.datagrams_received
-                },
-                source_datagrams_received: if has_shared_transport_envelope {
-                    0
-                } else {
-                    source_datagrams_received
-                },
-                repair_datagrams_received: if has_shared_transport_envelope {
-                    0
-                } else {
-                    repair_datagrams_received
-                },
-                systematic_shards_received: if has_shared_transport_envelope {
-                    0
-                } else {
-                    stats.systematic_shards_received
-                },
-                raptorq_shards_recovered: if has_shared_transport_envelope {
-                    0
-                } else {
-                    stats.raptorq_shards_recovered
-                },
-                selected_raptorq_fragments_recovered: format_state
-                    .selected_raptorq_fragments_recovered,
-                opus_epochs: format_state.opus_epochs.len() as u64,
-                flac_epochs: format_state.flac_epochs.len() as u64,
-                pcm_fallback_epochs: format_state.pcm_epochs.len() as u64,
-                erasure_epochs: format_state.erasure_epochs,
-                unexpected_payload_epochs: 0,
-                discontinuity_epochs: format_state.discontinuity_epochs,
-                expected_pcm_frames,
-                received_pcm_frames: format_state.received_pcm_frames,
-                missing_pcm_frames: expected_pcm_frames
-                    .saturating_sub(format_state.received_pcm_frames),
-                duplicate_or_late_epochs: format_state.duplicate_or_late_epochs,
-                transport_duplicate_or_late_epochs: if has_shared_transport_envelope {
-                    0
-                } else {
-                    stats.duplicate_or_late_epochs
-                },
-                wire_bytes: if has_shared_transport_envelope {
-                    0
-                } else {
-                    wire_bytes
-                },
-                render_ready_latency_ms: latency_ms.clone(),
-                latency_ms,
-                latency_time_series,
-            }
-        })
-        .collect::<Vec<_>>();
+        .zip(opus_states)
+        .map(
+            |((group_id, mut format_state), (opus_frames, opus_consumer))| {
+                let selected_formats = format_state.formats.len() as u64;
+                // Epochs of the size received (1 ms Opus Custom: 1,000 a
+                // second), or 5 ms if none arrived.
+                let expected_epochs = format_state
+                    .expected_epochs(duration_seconds, None)
+                    .saturating_mul(selected_formats);
+                let opus_consumer = opus_consumer
+                    .map(SoundKitOpusConsumer::finish)
+                    .transpose()?;
+                let expected_pcm_frames = duration_seconds
+                    .saturating_mul(u64::from(SAMPLE_RATE))
+                    .saturating_mul(selected_formats);
+                let received_epochs = format_state.selected_epoch_count();
+                let latency_ms = percentiles_ms(std::mem::take(&mut format_state.latencies_ns));
+                let latency_time_series =
+                    format_state.finish_latency_time_series(window.start_ns, duration_seconds);
+                Ok(ReceiveReport {
+                    schema: "needletail.aep1-48k-probe.receive.v2",
+                    lane: "native_udp_fec",
+                    session_id,
+                    group_id,
+                    formats: format_state.formats,
+                    sample_rate: SAMPLE_RATE,
+                    duration_seconds,
+                    expected_epochs,
+                    received_epochs,
+                    missing_epochs: expected_epochs.saturating_sub(received_epochs),
+                    deadline_ms,
+                    deadline_misses: format_state.deadline_misses,
+                    transport_counter_scope: if has_shared_transport_envelope {
+                        "multigroup_envelope"
+                    } else {
+                        "report"
+                    },
+                    datagrams_received: if has_shared_transport_envelope {
+                        0
+                    } else {
+                        stats.datagrams_received
+                    },
+                    source_datagrams_received: if has_shared_transport_envelope {
+                        0
+                    } else {
+                        source_datagrams_received
+                    },
+                    repair_datagrams_received: if has_shared_transport_envelope {
+                        0
+                    } else {
+                        repair_datagrams_received
+                    },
+                    systematic_shards_received: if has_shared_transport_envelope {
+                        0
+                    } else {
+                        stats.systematic_shards_received
+                    },
+                    raptorq_shards_recovered: if has_shared_transport_envelope {
+                        0
+                    } else {
+                        stats.raptorq_shards_recovered
+                    },
+                    selected_raptorq_fragments_recovered: format_state
+                        .selected_raptorq_fragments_recovered,
+                    opus_epochs: format_state.opus_epochs.len() as u64,
+                    flac_epochs: format_state.flac_epochs.len() as u64,
+                    pcm_fallback_epochs: format_state.pcm_epochs.len() as u64,
+                    erasure_epochs: format_state.erasure_epochs,
+                    unexpected_payload_epochs: 0,
+                    discontinuity_epochs: format_state.discontinuity_epochs,
+                    expected_pcm_frames,
+                    received_pcm_frames: format_state.received_pcm_frames,
+                    missing_pcm_frames: expected_pcm_frames
+                        .saturating_sub(format_state.received_pcm_frames),
+                    duplicate_or_late_epochs: format_state.duplicate_or_late_epochs,
+                    transport_duplicate_or_late_epochs: if has_shared_transport_envelope {
+                        0
+                    } else {
+                        stats.duplicate_or_late_epochs
+                    },
+                    wire_bytes: if has_shared_transport_envelope {
+                        0
+                    } else {
+                        wire_bytes
+                    },
+                    render_ready_latency_ms: latency_ms.clone(),
+                    latency_ms,
+                    latency_time_series,
+                    opus_frames: opus_frames.report(),
+                    opus_consumer,
+                })
+            },
+        )
+        .collect::<Result<Vec<_>>>()?;
     if group_count == 1 {
         return Ok(UdpReceiveOutput::Single(Box::new(
             reports
@@ -2619,6 +4234,7 @@ async fn receive_webtransport(options: WebTransportReceiveOptions<'_>) -> Result
         duration_seconds,
         deadline_ms,
         tail_seconds,
+        epoch_samples,
     } = options;
     let crypto = tls_client_config(tls_ca, b"h3")?;
     let client_config = h3_quinn::quinn::ClientConfig::new(Arc::new(
@@ -2669,9 +4285,9 @@ async fn receive_webtransport(options: WebTransportReceiveOptions<'_>) -> Result
 
     let transport = MultichannelAudioTransportAdapter::udp(65_535);
     let mut receiver = MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default());
-    let stop_ns =
-        session_id.saturating_add(duration_seconds.saturating_add(tail_seconds) * 1_000_000_000);
-    let media_end_ns = session_id.saturating_add(duration_seconds.saturating_mul(1_000_000_000));
+    let window = ReceiveWindow::new(session_id, now_unix_ns()?, duration_seconds, tail_seconds);
+    let stop_ns = window.stop_ns;
+    let media_end_ns = window.media_end_ns;
     let mut format_state = ReceiveFormatState::new(formats)?;
     let mut wire_bytes = 0_u64;
     let mut source_datagrams_received = 0_u64;
@@ -2717,16 +4333,15 @@ async fn receive_webtransport(options: WebTransportReceiveOptions<'_>) -> Result
             if group.session_id != session_id || group.group_id != group_id {
                 continue;
             }
-            format_state.observe(&group, arrival_ns, deadline_ms);
+            format_state.observe(&group, arrival_ns, deadline_ms, &window);
         }
     }
     endpoint.close(0_u32.into(), b"probe complete");
 
     let stats = receiver.stats();
     let selected_formats = format_state.formats.len() as u64;
-    let expected_epochs = duration_seconds
-        .saturating_mul(1_000)
-        .saturating_div(5)
+    let expected_epochs = format_state
+        .expected_epochs(duration_seconds, epoch_samples)
         .saturating_mul(selected_formats);
     let expected_pcm_frames = duration_seconds
         .saturating_mul(u64::from(SAMPLE_RATE))
@@ -2768,6 +4383,8 @@ async fn receive_webtransport(options: WebTransportReceiveOptions<'_>) -> Result
         render_ready_latency_ms: latency_ms.clone(),
         latency_ms,
         latency_time_series: Vec::new(),
+        opus_frames: OpusFrameReport::default(),
+        opus_consumer: None,
     })
 }
 
@@ -2790,7 +4407,12 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
         tail_seconds,
         expected_audio_codec,
         expected_pcm_channels,
+        soundkit_opus_protection,
+        object_sequence_origin,
+        abandon_after_ms,
         soundkit_key_file,
+        decode_soundkit_opus,
+        expected_opus_frame_samples,
         decoded_pcm_output,
         raw_part_output_dir,
         reference_pcm_s16le,
@@ -2831,11 +4453,34 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
     if soundkit_key_file.is_some() && expected_audio_codec != HlsAudioCodec::SoundkitOpus {
         bail!("--soundkit-key-file requires --expected-audio-codec soundkit-opus");
     }
-    if soundkit_key_file.is_none()
-        && (decoded_pcm_output.is_some() || reference_pcm_s16le.is_some())
-    {
-        bail!("consumer decode outputs require --soundkit-key-file");
+    let decode_opus = soundkit_key_file.is_some()
+        || decode_soundkit_opus
+        || decoded_pcm_output.is_some()
+        || reference_pcm_s16le.is_some();
+    if decode_opus && expected_audio_codec != HlsAudioCodec::SoundkitOpus {
+        bail!("consumer decode requires --expected-audio-codec soundkit-opus");
     }
+    if decode_opus
+        && soundkit_key_file.is_none()
+        && soundkit_opus_protection != SoundkitOpusProtection::Plain
+    {
+        bail!(
+            "consumer decode of encrypted SoundKit Opus requires --soundkit-key-file; \
+             plain packets need --soundkit-opus-protection plain"
+        );
+    }
+    if soundkit_key_file.is_some() && soundkit_opus_protection == SoundkitOpusProtection::Plain {
+        bail!("--soundkit-key-file decodes encrypted packets; drop it for plain protection");
+    }
+    if expected_opus_frame_samples.is_some()
+        && !matches!(
+            expected_audio_codec,
+            HlsAudioCodec::SoundkitOpus | HlsAudioCodec::Opus
+        )
+    {
+        bail!("--expected-opus-frame-samples requires an Opus --expected-audio-codec");
+    }
+    let mut opus_frames = OpusFrameObservation::new(expected_opus_frame_samples);
     let initial_pts_sequence = start_offset_ms.saturating_div(part_ms);
     let expected_parts = end_offset_ms.saturating_sub(start_offset_ms) / part_ms;
     let mut after_sequence: Option<u64> = None;
@@ -2864,6 +4509,9 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
     let mut opaque_flac_frame_mismatches = 0_u64;
     let mut opus_media_parts_verified = 0_u64;
     let mut opus_media_packet_mismatches = 0_u64;
+    let mut fmp4_video_parts_verified = 0_u64;
+    let mut fmp4_video_part_mismatches = 0_u64;
+    let mut fmp4_sequence_offset: Option<i64> = None;
     if let Some(dir) = raw_part_output_dir {
         std::fs::create_dir_all(dir)
             .with_context(|| format!("create raw LL-HLS part output dir {}", dir.display()))?;
@@ -2919,20 +4567,32 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
         }
         sleep(Duration::from_millis(part_ms.clamp(1, 25))).await;
     };
+    if let Some(origin) = object_sequence_origin {
+        // The caller knows which object carries offset zero, so the first
+        // object of this window is exact and is never moved by the playlist.
+        object_sequence_baseline = origin
+            .checked_add(initial_pts_sequence)
+            .context("--object-sequence-origin plus the start offset overflows")?;
+        allow_initial_object_rebase = false;
+    }
     let mut object_sequence_started = false;
-    let mut opus_consumer = soundkit_key_file
-        .map(|key_file| {
-            SoundKitOpusConsumer::from_key_file(
-                key_file,
-                object_sequence_baseline,
-                decoded_pcm_output,
-                reference_pcm_s16le,
-                reference_leading_silence_frames,
-                start_offset_ms,
-                end_offset_ms.saturating_sub(start_offset_ms),
-            )
+    let mut opus_consumer = if decode_opus {
+        let consumer_options = OpusConsumerOptions {
+            first_sequence: object_sequence_baseline,
+            decoded_pcm_output,
+            reference_pcm_s16le,
+            reference_leading_silence_frames,
+            reference_start_offset_ms: start_offset_ms,
+            reference_window_ms: end_offset_ms.saturating_sub(start_offset_ms),
+            expected_frame_samples: expected_opus_frame_samples,
+        };
+        Some(match soundkit_key_file {
+            Some(key_file) => SoundKitOpusConsumer::from_key_file(key_file, consumer_options)?,
+            None => SoundKitOpusConsumer::plain(consumer_options)?,
         })
-        .transpose()?;
+    } else {
+        None
+    };
 
     if parts_per_response > 1 {
         if expected_parts % parts_per_response != 0 {
@@ -3075,7 +4735,9 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                             deadline_misses = deadline_misses.saturating_add(1);
                         }
                         availability_latencies_ns.record(latency_ns);
-                        if soundkit_opus_part_is_valid(part, part_ms) {
+                        if soundkit_opus_part_is_valid(part, part_ms, soundkit_opus_protection)
+                            && opus_frames.observe(expected_audio_codec, part)
+                        {
                             opus_media_parts_verified = opus_media_parts_verified.saturating_add(1);
                             init_audio_codec_verified = true;
                         } else {
@@ -3168,8 +4830,15 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                     allow_initial_object_rebase = false;
                     object_sequence_started = true;
                     after_sequence = Some(sequence);
-                    let opus_valid =
-                        opus_media_part_is_valid(expected_audio_codec, &response.body, part_ms);
+                    let opus_valid = opus_media_part_is_valid(
+                        expected_audio_codec,
+                        &response.body,
+                        part_ms,
+                        soundkit_opus_protection,
+                    )
+                    .map(|valid| {
+                        valid && opus_frames.observe(expected_audio_codec, &response.body)
+                    });
                     let opaque_flac_valid = expected_audio_codec == HlsAudioCodec::OpaqueFlac
                         && opaque_flac_part_is_valid(&response.body);
                     let pts_ms = media_part_pts_ms(
@@ -3232,6 +4901,19 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                             } else {
                                 opus_media_packet_mismatches =
                                     opus_media_packet_mismatches.saturating_add(1);
+                            }
+                        }
+                        if expected_audio_codec == HlsAudioCodec::H264 {
+                            if h264_part_is_valid(
+                                &response.body,
+                                sequence,
+                                &mut fmp4_sequence_offset,
+                            ) {
+                                fmp4_video_parts_verified =
+                                    fmp4_video_parts_verified.saturating_add(1);
+                            } else {
+                                fmp4_video_part_mismatches =
+                                    fmp4_video_part_mismatches.saturating_add(1);
                             }
                         }
                         if expected_audio_codec == HlsAudioCodec::OpaqueFlac {
@@ -3325,8 +5007,11 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                             playlist_has_ll_hls_tags |=
                                 playlist_matches_format(&playlist.body, expected_audio_codec);
                             if let Some(window) = hls_playlist_object_window(&playlist.body)? {
-                                let refreshed_sequence =
-                                    refreshed_hls_object_sequence(object_sequence_baseline, window);
+                                let refreshed_sequence = if object_sequence_origin.is_some() {
+                                    object_sequence_baseline
+                                } else {
+                                    refreshed_hls_object_sequence(object_sequence_baseline, window)
+                                };
                                 if refreshed_sequence != object_sequence_baseline {
                                     object_sequence_baseline = refreshed_sequence;
                                     after_sequence = object_sequence_baseline.checked_sub(1);
@@ -3347,9 +5032,26 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
         type PartRequest = BoxFuture<'static, (u64, Result<SimpleHttpResponse>)>;
         let mut next_sequence = object_sequence_baseline;
         let mut in_flight = FuturesUnordered::<PartRequest>::new();
+        // Requested sequences that have no answer yet.
+        let mut pending = std::collections::BTreeSet::<u64>::new();
+        let abandon_after_ns = abandon_after_ms.map(|ms| ms.saturating_mul(1_000_000));
+        // Nominal time at which an object is complete at the source.
+        let complete_ns = |sequence: u64, baseline: u64| -> u64 {
+            session_id.saturating_add(
+                start_offset_ms
+                    .saturating_add(
+                        sequence
+                            .saturating_sub(baseline)
+                            .saturating_add(1)
+                            .saturating_mul(part_ms),
+                    )
+                    .saturating_mul(1_000_000),
+            )
+        };
         while in_flight.len() < H3_PART_PIPELINE_DEPTH {
             let requested_sequence = next_sequence;
             next_sequence = next_sequence.saturating_add(1);
+            pending.insert(requested_sequence);
             let path = hls_path(
                 path_prefix,
                 stream_id,
@@ -3365,16 +5067,70 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
             in_flight.push(async move { (requested_sequence, sender.get(path).await) }.boxed());
         }
 
+        // Keep H3_PART_PIPELINE_DEPTH requests outstanding that are not
+        // overdue. Used with --abandon-after-ms only: an overdue request does
+        // not hold back later parts, and a reader that was behind does not
+        // request further ahead than the pipeline depth afterwards.
+        macro_rules! top_up_part_requests {
+            () => {{
+                let now_ns = now_unix_ns()?;
+                loop {
+                    let active = pending
+                        .iter()
+                        .rev()
+                        .take_while(|sequence| {
+                            complete_ns(**sequence, object_sequence_baseline)
+                                .saturating_add(H3_PART_OVERDUE_GRACE_NS)
+                                > now_ns
+                        })
+                        .count();
+                    if active >= H3_PART_PIPELINE_DEPTH
+                        || pending.len() >= H3_PART_PENDING_LIMIT
+                        || part_coverage.received_parts >= expected_parts
+                    {
+                        break;
+                    }
+                    let sequence = next_sequence;
+                    next_sequence = next_sequence.saturating_add(1);
+                    let path = hls_path(
+                        path_prefix,
+                        stream_id,
+                        &format!("part{sequence}.{}", expected_audio_codec.media_extension()),
+                    );
+                    let sender = h3_client
+                        .as_ref()
+                        .context("HTTP/3 media pipeline omitted its connection")?
+                        .request_sender();
+                    pending.insert(sequence);
+                    in_flight.push(async move { (sequence, sender.get(path).await) }.boxed());
+                }
+            }};
+        }
+
         while now_unix_ns()? < stop_ns
             && !in_flight.is_empty()
             && part_coverage.received_parts < expected_parts
         {
             let remaining = Duration::from_nanos(stop_ns.saturating_sub(now_unix_ns()?));
-            let Some((requested_sequence, response)) =
-                timeout(remaining, in_flight.next()).await.ok().flatten()
-            else {
-                break;
+            let (requested_sequence, response) = if abandon_after_ns.is_some() {
+                // Wake often enough to request a part on time while an earlier
+                // request is overdue.
+                let tick = Duration::from_millis(part_ms.clamp(1, 20)).min(remaining);
+                match timeout(tick, in_flight.next()).await {
+                    Ok(Some(answer)) => answer,
+                    Ok(None) => break,
+                    Err(_) => {
+                        top_up_part_requests!();
+                        continue;
+                    }
+                }
+            } else {
+                let Some(answer) = timeout(remaining, in_flight.next()).await.ok().flatten() else {
+                    break;
+                };
+                answer
             };
+            pending.remove(&requested_sequence);
             let response = match response {
                 Ok(response) => response,
                 Err(first_error) => {
@@ -3401,12 +5157,24 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                         })?;
 
                     // Every pending request belongs to the closed connection.
-                    // Restart at the earliest part that has not passed validation.
+                    // Restart at the earliest part that has not passed validation
+                    // and has not been given up.
                     in_flight = FuturesUnordered::<PartRequest>::new();
+                    pending.clear();
                     next_sequence = restart_sequence;
+                    if let Some(abandon_ns) = abandon_after_ns {
+                        let now_ns = now_unix_ns()?;
+                        while complete_ns(next_sequence, object_sequence_baseline)
+                            .saturating_add(abandon_ns)
+                            <= now_ns
+                        {
+                            next_sequence = next_sequence.saturating_add(1);
+                        }
+                    }
                     while in_flight.len() < H3_PART_PIPELINE_DEPTH {
                         let requested_sequence = next_sequence;
                         next_sequence = next_sequence.saturating_add(1);
+                        pending.insert(requested_sequence);
                         let path = hls_path(
                             path_prefix,
                             stream_id,
@@ -3425,12 +5193,20 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
             };
             wire_bytes = wire_bytes.saturating_add(response.wire_bytes as u64);
             let mut retry_sequence = None;
+            let arrival_or_now_ns = now_unix_ns()?;
             match response.status {
                 200 => {
                     media_responses = media_responses.saturating_add(1);
                     object_sequence_started = true;
-                    let opus_valid =
-                        opus_media_part_is_valid(expected_audio_codec, &response.body, part_ms);
+                    let opus_valid = opus_media_part_is_valid(
+                        expected_audio_codec,
+                        &response.body,
+                        part_ms,
+                        soundkit_opus_protection,
+                    )
+                    .map(|valid| {
+                        valid && opus_frames.observe(expected_audio_codec, &response.body)
+                    });
                     let opaque_flac_valid = expected_audio_codec == HlsAudioCodec::OpaqueFlac
                         && opaque_flac_part_is_valid(&response.body);
                     let pts_ms = media_part_pts_ms(
@@ -3493,6 +5269,19 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                             } else {
                                 opus_media_packet_mismatches =
                                     opus_media_packet_mismatches.saturating_add(1);
+                            }
+                        }
+                        if expected_audio_codec == HlsAudioCodec::H264 {
+                            if h264_part_is_valid(
+                                &response.body,
+                                requested_sequence,
+                                &mut fmp4_sequence_offset,
+                            ) {
+                                fmp4_video_parts_verified =
+                                    fmp4_video_parts_verified.saturating_add(1);
+                            } else {
+                                fmp4_video_part_mismatches =
+                                    fmp4_video_part_mismatches.saturating_add(1);
                             }
                         }
                         if expected_audio_codec == HlsAudioCodec::OpaqueFlac {
@@ -3576,8 +5365,11 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                             playlist_has_ll_hls_tags |=
                                 playlist_matches_format(&playlist.body, expected_audio_codec);
                             if let Some(window) = hls_playlist_object_window(&playlist.body)? {
-                                let refreshed_sequence =
-                                    refreshed_hls_object_sequence(object_sequence_baseline, window);
+                                let refreshed_sequence = if object_sequence_origin.is_some() {
+                                    object_sequence_baseline
+                                } else {
+                                    refreshed_hls_object_sequence(object_sequence_baseline, window)
+                                };
                                 if refreshed_sequence != object_sequence_baseline {
                                     object_sequence_baseline = refreshed_sequence;
                                     next_sequence = next_sequence.max(object_sequence_baseline);
@@ -3588,22 +5380,35 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                             }
                         }
                     }
-                    if requested_sequence >= object_sequence_baseline {
+                    // A part the edge still lacks after the abandon time is not
+                    // requested again. It stays missing in the report.
+                    let given_up = abandon_after_ns.is_some_and(|abandon_ns| {
+                        complete_ns(requested_sequence, object_sequence_baseline)
+                            .saturating_add(abandon_ns)
+                            <= arrival_or_now_ns
+                    });
+                    if requested_sequence >= object_sequence_baseline && !given_up {
                         retry_sequence = Some(requested_sequence);
                     }
                 }
                 status => bail!("LL-HLS tail returned HTTP {status}"),
             }
 
-            let sequence_to_schedule = retry_sequence.or_else(|| {
-                if part_coverage.received_parts < expected_parts {
-                    let sequence = next_sequence;
-                    next_sequence = next_sequence.saturating_add(1);
-                    Some(sequence)
-                } else {
-                    None
-                }
-            });
+            let sequence_to_schedule = if abandon_after_ns.is_some() {
+                // The top-up below requests the next parts, bounded by the
+                // pipeline depth.
+                retry_sequence
+            } else {
+                retry_sequence.or_else(|| {
+                    if part_coverage.received_parts < expected_parts {
+                        let sequence = next_sequence;
+                        next_sequence = next_sequence.saturating_add(1);
+                        Some(sequence)
+                    } else {
+                        None
+                    }
+                })
+            };
             if let Some(requested_sequence) = sequence_to_schedule {
                 let path = hls_path(
                     path_prefix,
@@ -3617,7 +5422,11 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
                     .as_ref()
                     .context("HTTP/3 media pipeline omitted its connection")?
                     .request_sender();
+                pending.insert(requested_sequence);
                 in_flight.push(async move { (requested_sequence, sender.get(path).await) }.boxed());
+            }
+            if abandon_after_ns.is_some() {
+                top_up_part_requests!();
             }
         }
     }
@@ -3692,12 +5501,16 @@ async fn receive_hls(options: HlsReceiveOptions<'_>) -> Result<HlsReceiveReport>
         init_audio_codec: init_audio_codec.map(HlsAudioCodec::as_str),
         init_audio_codec_verified,
         expected_pcm_channels,
+        soundkit_opus_protection: soundkit_opus_protection.as_str(),
         pcm_media_parts_verified,
         pcm_media_size_mismatches,
         opaque_flac_media_parts_verified,
         opaque_flac_frame_mismatches,
         opus_media_parts_verified,
         opus_media_packet_mismatches,
+        fmp4_video_parts_verified,
+        fmp4_video_part_mismatches,
+        opus_frames: opus_frames.report(),
         opus_consumer,
         playlist_has_ll_hls_tags,
         publication_to_cache_latency_ms: publication_to_cache_latencies_ns.summary(),
@@ -3800,12 +5613,16 @@ impl HlsBundleStreamState {
             init_audio_codec_verified: self.opus_media_parts_verified > 0
                 && self.opus_media_packet_mismatches == 0,
             expected_pcm_channels: reader.expected_pcm_channels,
+            soundkit_opus_protection: reader.soundkit_opus_protection.as_str(),
             pcm_media_parts_verified: 0,
             pcm_media_size_mismatches: 0,
             opaque_flac_media_parts_verified: 0,
             opaque_flac_frame_mismatches: 0,
             opus_media_parts_verified: self.opus_media_parts_verified,
             opus_media_packet_mismatches: self.opus_media_packet_mismatches,
+            fmp4_video_parts_verified: 0,
+            fmp4_video_part_mismatches: 0,
+            opus_frames: OpusFrameReport::default(),
             opus_consumer: None,
             playlist_has_ll_hls_tags: self.playlist_has_ll_hls_tags,
             publication_to_cache_latency_ms: self.publication_to_cache_latencies_ns.summary(),
@@ -4059,7 +5876,11 @@ async fn receive_hls_bundle_customer(
                     latency_ns,
                     deadline_missed,
                 );
-                if soundkit_opus_part_is_valid(part, reader.part_ms) {
+                if soundkit_opus_part_is_valid(
+                    part,
+                    reader.part_ms,
+                    reader.soundkit_opus_protection,
+                ) {
                     state.opus_media_parts_verified =
                         state.opus_media_parts_verified.saturating_add(1);
                 } else {
@@ -4244,7 +6065,12 @@ async fn receive_hls_load_customer(
                 tail_seconds: reader.tail_seconds,
                 expected_audio_codec: reader.expected_audio_codec,
                 expected_pcm_channels: reader.expected_pcm_channels,
+                soundkit_opus_protection: reader.soundkit_opus_protection,
+                object_sequence_origin: reader.object_sequence_origin,
+                abandon_after_ms: reader.abandon_after_ms,
                 soundkit_key_file: None,
+                decode_soundkit_opus: false,
+                expected_opus_frame_samples: None,
                 decoded_pcm_output: None,
                 raw_part_output_dir: None,
                 reference_pcm_s16le: None,
@@ -4330,7 +6156,12 @@ async fn receive_hls_load_customer(
                     tail_seconds: stream_reader.tail_seconds,
                     expected_audio_codec: stream_reader.expected_audio_codec,
                     expected_pcm_channels: stream_reader.expected_pcm_channels,
+                    soundkit_opus_protection: stream_reader.soundkit_opus_protection,
+                    object_sequence_origin: stream_reader.object_sequence_origin,
+                    abandon_after_ms: stream_reader.abandon_after_ms,
                     soundkit_key_file: None,
+                    decode_soundkit_opus: false,
+                    expected_opus_frame_samples: None,
                     decoded_pcm_output: None,
                     raw_part_output_dir: None,
                     reference_pcm_s16le: None,
@@ -4587,6 +6418,10 @@ async fn load_hls(options: HlsLoadOptions) -> Result<HlsLoadReport> {
         .iter()
         .map(|report| report.opus_media_packet_mismatches)
         .sum::<u64>();
+    let fmp4_video_part_mismatches_total = reports
+        .iter()
+        .map(|report| report.fmp4_video_part_mismatches)
+        .sum::<u64>();
     let playlist_verified_readers = reports
         .iter()
         .filter(|report| report.playlist_has_ll_hls_tags)
@@ -4644,6 +6479,7 @@ async fn load_hls(options: HlsLoadOptions) -> Result<HlsLoadReport> {
         && pcm_media_size_mismatches_total == 0
         && opaque_flac_frame_mismatches_total == 0
         && opus_media_packet_mismatches_total == 0
+        && fmp4_video_part_mismatches_total == 0
         && playlist_verified_readers == requested_track_readers;
 
     Ok(HlsLoadReport {
@@ -4674,6 +6510,7 @@ async fn load_hls(options: HlsLoadOptions) -> Result<HlsLoadReport> {
         arrival_seed: options.arrival_seed,
         expected_audio_codec: options.expected_audio_codec.as_str(),
         expected_pcm_channels: options.expected_pcm_channels,
+        soundkit_opus_protection: options.soundkit_opus_protection.as_str(),
         customers_requested: options.readers,
         h3_connections: matches!(options.transport, HlsTransport::H3)
             .then_some(options.readers)
@@ -4692,6 +6529,7 @@ async fn load_hls(options: HlsLoadOptions) -> Result<HlsLoadReport> {
         pcm_media_size_mismatches_total,
         opaque_flac_frame_mismatches_total,
         opus_media_packet_mismatches_total,
+        fmp4_video_part_mismatches_total,
         playlist_verified_readers,
         wire_bytes_total,
         connection_setup_ms,
@@ -4938,8 +6776,9 @@ impl H3HttpsClient {
         server_name: &str,
         tls_ca: Option<&Path>,
     ) -> Result<()> {
-        if self.reconnects >= H3_REQUEST_RECONNECT_LIMIT {
-            bail!("HTTP/3 connection exceeded {H3_REQUEST_RECONNECT_LIMIT} reconnects");
+        let limit = h3_request_reconnect_limit();
+        if self.reconnects >= limit {
+            bail!("HTTP/3 connection exceeded {limit} reconnects");
         }
         let prior_wire_bytes = self.wire_bytes();
         let reconnects = self.reconnects.saturating_add(1);
@@ -5121,6 +6960,12 @@ fn media_part_pts_ms(
         );
     }
     let decode_time = parse_fmp4_tfdt_ms(bytes).context("LL-HLS fMP4 part omitted a valid tfdt")?;
+    if codec == HlsAudioCodec::H264 {
+        return decode_time
+            .checked_mul(1_000)
+            .map(|ticks| ticks / VIDEO_TIMESCALE)
+            .context("H.264 LL-HLS part PTS overflow");
+    }
     if codec == HlsAudioCodec::Opus {
         return decode_time
             .checked_mul(1_000)
@@ -5145,6 +6990,12 @@ fn media_part_duration_ms(codec: HlsAudioCodec, bytes: &[u8], part_ms: u64) -> R
                 .checked_add(u64::from(sample_duration))
                 .context("LL-HLS fMP4 sample duration overflow")
         })?;
+    if codec == HlsAudioCodec::H264 {
+        return duration
+            .checked_mul(1_000)
+            .map(|ticks| ticks / VIDEO_TIMESCALE)
+            .context("H.264 LL-HLS part duration overflow");
+    }
     if codec == HlsAudioCodec::Opus {
         return duration
             .checked_mul(1_000)
@@ -5281,6 +7132,8 @@ fn playlist_matches_format(bytes: &[u8], codec: HlsAudioCodec) -> bool {
 
 fn detect_init_audio_codec(bytes: &[u8]) -> Option<HlsAudioCodec> {
     [
+        // A video initialization segment may also carry an audio track.
+        HlsAudioCodec::H264,
         HlsAudioCodec::Opus,
         HlsAudioCodec::Ipcm,
         HlsAudioCodec::Fpcm,
@@ -5298,6 +7151,7 @@ fn detect_init_audio_codec(bytes: &[u8]) -> Option<HlsAudioCodec> {
 fn pcm_init_parameters_match(bytes: &[u8], codec: HlsAudioCodec, expected_channels: u16) -> bool {
     let (sample_size, marker) = match codec {
         HlsAudioCodec::Flac | HlsAudioCodec::Opus => return true,
+        HlsAudioCodec::H264 => return fmp4_first_mdhd_timescale(bytes) == Some(VIDEO_TIMESCALE),
         HlsAudioCodec::OpaqueFlac | HlsAudioCodec::SoundkitOpus => return false,
         HlsAudioCodec::Ipcm => (24, b"ipcm"),
         HlsAudioCodec::Fpcm => (32, b"fpcm"),
@@ -5322,7 +7176,8 @@ fn expected_pcm_part_bytes(codec: HlsAudioCodec, channels: u16, part_ms: u64) ->
         HlsAudioCodec::Flac
         | HlsAudioCodec::OpaqueFlac
         | HlsAudioCodec::Opus
-        | HlsAudioCodec::SoundkitOpus => return None,
+        | HlsAudioCodec::SoundkitOpus
+        | HlsAudioCodec::H264 => return None,
         HlsAudioCodec::Ipcm => 3_u64,
         HlsAudioCodec::Fpcm => 4_u64,
     };
@@ -5387,7 +7242,17 @@ fn split_soundkit_opus_parts(bytes: &[u8], part_ms: u64) -> Result<Vec<&[u8]>> {
     Ok(parts)
 }
 
-fn soundkit_opus_part_is_valid(mut bytes: &[u8], part_ms: u64) -> bool {
+/// Validate every SoundKit v2 Opus packet of one cached media part.
+///
+/// The packet CRC32 is written by the publisher over the header and the
+/// payload, so a match proves the bytes are the ones that were published.
+/// Plain packets have no AEAD tag to protect them, so plain protection
+/// requires the CRC32 on every packet.
+fn soundkit_opus_part_is_valid(
+    mut bytes: &[u8],
+    part_ms: u64,
+    protection: SoundkitOpusProtection,
+) -> bool {
     if bytes.is_empty() || part_ms == 0 {
         return false;
     }
@@ -5412,16 +7277,31 @@ fn soundkit_opus_part_is_valid(mut bytes: &[u8], part_ms: u64) -> bool {
             || !(1..=2).contains(&header.channels())
             || header.frame_count() == 0
             || payload_size == 0
-            || !header.is_encrypted()
         {
             return false;
         }
-        if header.packet_crc32_value().is_some()
-            && !matches!(
+        let crc_required = match protection {
+            SoundkitOpusProtection::Encrypted => {
+                if !header.is_encrypted() {
+                    return false;
+                }
+                false
+            }
+            SoundkitOpusProtection::Plain => {
+                if header.is_encrypted() {
+                    return false;
+                }
+                true
+            }
+        };
+        if header.packet_crc32_value().is_some() {
+            if !matches!(
                 header.verify_packet_crc32(&bytes[..header_size], &bytes[header_size..packet_size]),
                 Ok(true)
-            )
-        {
+            ) {
+                return false;
+            }
+        } else if crc_required {
             return false;
         }
         total_frames = total_frames.saturating_add(u64::from(header.frame_count()));
@@ -5432,10 +7312,19 @@ fn soundkit_opus_part_is_valid(mut bytes: &[u8], part_ms: u64) -> bool {
         && total_frames.saturating_mul(1_000) == u64::from(SAMPLE_RATE).saturating_mul(part_ms)
 }
 
-fn opus_media_part_is_valid(codec: HlsAudioCodec, bytes: &[u8], part_ms: u64) -> Option<bool> {
+fn opus_media_part_is_valid(
+    codec: HlsAudioCodec,
+    bytes: &[u8],
+    part_ms: u64,
+    soundkit_opus_protection: SoundkitOpusProtection,
+) -> Option<bool> {
     match codec {
         HlsAudioCodec::Opus => Some(fmp4_opus_part_is_valid(bytes, part_ms)),
-        HlsAudioCodec::SoundkitOpus => Some(soundkit_opus_part_is_valid(bytes, part_ms)),
+        HlsAudioCodec::SoundkitOpus => Some(soundkit_opus_part_is_valid(
+            bytes,
+            part_ms,
+            soundkit_opus_protection,
+        )),
         _ => None,
     }
 }
@@ -5553,6 +7442,122 @@ fn fmp4_mdat_payload(bytes: &[u8]) -> Option<&[u8]> {
         offset += size;
     }
     None
+}
+
+/// Timescale of the video track that the contributor's fMP4 bridge writes.
+const VIDEO_TIMESCALE: u64 = 90_000;
+
+/// One fMP4 media part: its fragment sequence number and whether the sample
+/// sizes of every track add up to the media data that follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fmp4FragmentSummary {
+    fragment_sequence: u32,
+    sample_bytes: u64,
+    media_data_bytes: u64,
+    tracks: u32,
+}
+
+fn fmp4_child_boxes(bytes: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
+    let mut boxes = Vec::new();
+    let mut offset = 0_usize;
+    while offset < bytes.len() {
+        let header = bytes.get(offset..offset.checked_add(8)?)?;
+        let size = usize::try_from(u32::from_be_bytes(header[..4].try_into().ok()?)).ok()?;
+        let kind: [u8; 4] = header[4..8].try_into().ok()?;
+        let end = offset.checked_add(size)?;
+        if size < 8 || end > bytes.len() {
+            return None;
+        }
+        boxes.push((kind, &bytes[offset + 8..end]));
+        offset = end;
+    }
+    Some(boxes)
+}
+
+/// Parse a part that must be exactly one `moof` followed by one `mdat`.
+fn fmp4_fragment_summary(bytes: &[u8]) -> Option<Fmp4FragmentSummary> {
+    let top = fmp4_child_boxes(bytes)?;
+    let [(moof_kind, moof), (mdat_kind, mdat)] = top.as_slice() else {
+        return None;
+    };
+    if moof_kind != b"moof" || mdat_kind != b"mdat" {
+        return None;
+    }
+    let mut fragment_sequence = None;
+    let mut sample_bytes = 0_u64;
+    let mut tracks = 0_u32;
+    for (kind, body) in fmp4_child_boxes(moof)? {
+        match &kind {
+            b"mfhd" => {
+                fragment_sequence = Some(u32::from_be_bytes(body.get(4..8)?.try_into().ok()?));
+            }
+            b"traf" => {
+                let mut has_decode_time = false;
+                let mut has_run = false;
+                for (kind, body) in fmp4_child_boxes(body)? {
+                    match &kind {
+                        b"tfdt" => has_decode_time = true,
+                        b"trun" => {
+                            // Rebuild the box header that the geometry parser expects.
+                            let mut boxed = Vec::with_capacity(body.len() + 8);
+                            boxed.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+                            boxed.extend_from_slice(b"trun");
+                            boxed.extend_from_slice(body);
+                            for (_duration, size) in fmp4_trun_sample_geometry(&boxed)? {
+                                sample_bytes = sample_bytes.checked_add(u64::from(size))?;
+                            }
+                            has_run = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !has_decode_time || !has_run {
+                    return None;
+                }
+                tracks = tracks.checked_add(1)?;
+            }
+            _ => {}
+        }
+    }
+    Some(Fmp4FragmentSummary {
+        fragment_sequence: fragment_sequence?,
+        sample_bytes,
+        media_data_bytes: mdat.len() as u64,
+        tracks,
+    })
+}
+
+/// Structure check of one H.264 fMP4 part. `sequence_offset` is the difference
+/// between the fragment sequence number and the object sequence. The first
+/// valid part sets it, and every later part must keep it.
+fn h264_part_is_valid(
+    bytes: &[u8],
+    object_sequence: u64,
+    sequence_offset: &mut Option<i64>,
+) -> bool {
+    let Some(summary) = fmp4_fragment_summary(bytes) else {
+        return false;
+    };
+    if summary.tracks == 0
+        || summary.sample_bytes == 0
+        || summary.sample_bytes != summary.media_data_bytes
+    {
+        return false;
+    }
+    let Ok(object_sequence) = i64::try_from(object_sequence) else {
+        return false;
+    };
+    let offset = i64::from(summary.fragment_sequence) - object_sequence;
+    *sequence_offset.get_or_insert(offset) == offset
+}
+
+fn fmp4_first_mdhd_timescale(bytes: &[u8]) -> Option<u64> {
+    let type_offset = bytes.windows(4).position(|window| window == b"mdhd")?;
+    let version = *bytes.get(type_offset + 4)?;
+    let value_offset = type_offset + 8 + if version == 1 { 16 } else { 8 };
+    Some(u64::from(u32::from_be_bytes(
+        bytes.get(value_offset..value_offset + 4)?.try_into().ok()?,
+    )))
 }
 
 fn parse_fmp4_tfdt_ms(bytes: &[u8]) -> Option<u64> {
@@ -5699,12 +7704,13 @@ fn strip_h3_datagram_context(wire: &[u8]) -> Result<&[u8]> {
 
 fn signal_s24le(
     first_sample: u64,
+    frame_count: u32,
     channel_start: u16,
     channels: u16,
     signal: ProbeSignal,
 ) -> Vec<u8> {
-    let mut pcm = Vec::with_capacity(FRAME_COUNT as usize * usize::from(channels) * 3);
-    for frame in 0..FRAME_COUNT {
+    let mut pcm = Vec::with_capacity(frame_count as usize * usize::from(channels) * 3);
+    for frame in 0..frame_count {
         let sample_index = first_sample.saturating_add(u64::from(frame));
         for local_channel in 0..channels {
             let channel = channel_start.saturating_add(local_channel);
@@ -5722,7 +7728,13 @@ fn signal_s24le(
 
 #[cfg(test)]
 fn sine_s24le(first_sample: u64) -> Vec<u8> {
-    signal_s24le(first_sample, 0, DEFAULT_CHANNELS, ProbeSignal::Sine)
+    signal_s24le(
+        first_sample,
+        FRAME_COUNT,
+        0,
+        DEFAULT_CHANNELS,
+        ProbeSignal::Sine,
+    )
 }
 
 fn duplicated_sine_sample(sample_index: u64) -> i32 {
@@ -5829,6 +7841,30 @@ fn now_unix_ns() -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_receiver_that_joins_a_running_session_listens_for_its_whole_duration() {
+        // The session started a minute ago; the listener joins now and asks
+        // for ten seconds. It must listen for ten seconds and a tail from
+        // now, not stop at once because the session's first ten seconds are
+        // over (the zero of the 21 November comparison).
+        let now_ns = 1_795_272_252_000_000_000_u64;
+        let session_id = now_ns - 60_000_000_000;
+        let window = super::ReceiveWindow::new(session_id, now_ns, 10, 3);
+        assert_eq!(window.start_ns, now_ns);
+        assert_eq!(window.media_end_ns, now_ns + 10_000_000_000);
+        assert_eq!(window.stop_ns, now_ns + 13_000_000_000);
+    }
+
+    #[test]
+    fn a_receiver_that_subscribes_before_the_session_starts_counts_from_its_start() {
+        let now_ns = 1_795_272_252_000_000_000_u64;
+        let session_id = now_ns + 2_000_000_000;
+        let window = super::ReceiveWindow::new(session_id, now_ns, 10, 3);
+        assert_eq!(window.start_ns, session_id);
+        assert_eq!(window.media_end_ns, session_id + 10_000_000_000);
+        assert_eq!(window.stop_ns, session_id + 13_000_000_000);
+    }
+
     use super::*;
 
     fn test_soundkit_opus_part(id: u8) -> Vec<u8> {
@@ -5862,8 +7898,178 @@ mod tests {
         assert_eq!(parts.len(), 40);
         for (actual, expected) in parts.into_iter().zip(&expected) {
             assert_eq!(actual, expected);
-            assert!(soundkit_opus_part_is_valid(actual, 5));
+            assert!(soundkit_opus_part_is_valid(
+                actual,
+                5,
+                SoundkitOpusProtection::Encrypted
+            ));
         }
+    }
+
+    /// One plain SoundKit Opus packet as the direct qualification source
+    /// publishes it: no encrypted flag, and a packet CRC32 when requested.
+    fn test_plain_soundkit_opus_part(id: u8, with_crc: bool) -> Vec<u8> {
+        let payload = [id; 12];
+        let mut header = FrameHeaderV2::new(
+            EncodingFlag::Opus,
+            payload.len() as u32,
+            FRAME_COUNT,
+            SAMPLE_RATE,
+            2,
+            16,
+            frame_header::Endianness::LittleEndian,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        if with_crc {
+            header = header.with_packet_crc32(&payload).unwrap();
+        }
+        let mut bytes = Vec::with_capacity(header.size() + payload.len());
+        header.encode(&mut bytes).unwrap();
+        bytes.extend_from_slice(&payload);
+        bytes
+    }
+
+    /// One fMP4 part with a video and an audio track fragment.
+    fn test_fmp4_av_part(
+        fragment_sequence: u32,
+        decode_time: u64,
+        video: &[u32],
+        audio: &[u32],
+    ) -> Vec<u8> {
+        fn boxed(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out
+        }
+        fn traf(track: u32, decode_time: u64, duration: u32, sizes: &[u32]) -> Vec<u8> {
+            let mut tfhd = vec![0, 0, 0, 0];
+            tfhd.extend_from_slice(&track.to_be_bytes());
+            let mut tfdt = vec![1, 0, 0, 0];
+            tfdt.extend_from_slice(&decode_time.to_be_bytes());
+            // Flags: data offset, sample duration, sample size.
+            let mut trun = vec![0, 0, 0x03, 0x01];
+            trun.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+            trun.extend_from_slice(&0_u32.to_be_bytes());
+            for size in sizes {
+                trun.extend_from_slice(&duration.to_be_bytes());
+                trun.extend_from_slice(&size.to_be_bytes());
+            }
+            let mut body = boxed(b"tfhd", &tfhd);
+            body.extend_from_slice(&boxed(b"tfdt", &tfdt));
+            body.extend_from_slice(&boxed(b"trun", &trun));
+            boxed(b"traf", &body)
+        }
+        let mut mfhd = vec![0, 0, 0, 0];
+        mfhd.extend_from_slice(&fragment_sequence.to_be_bytes());
+        let mut moof = boxed(b"mfhd", &mfhd);
+        moof.extend_from_slice(&traf(1, decode_time, 3_750, video));
+        moof.extend_from_slice(&traf(2, 0, 1_024, audio));
+        let media = vec![0x5a; (video.iter().sum::<u32>() + audio.iter().sum::<u32>()) as usize];
+        let mut part = boxed(b"moof", &moof);
+        part.extend_from_slice(&boxed(b"mdat", &media));
+        part
+    }
+
+    #[test]
+    fn h264_part_check_requires_whole_samples_and_a_steady_fragment_sequence() {
+        let part = test_fmp4_av_part(61, 1_351_920, &[900, 400, 300, 200, 100, 100], &[40, 41]);
+        let summary = fmp4_fragment_summary(&part).unwrap();
+        assert_eq!(summary.fragment_sequence, 61);
+        assert_eq!(summary.tracks, 2);
+        assert_eq!(summary.sample_bytes, 2_081);
+        assert_eq!(summary.media_data_bytes, 2_081);
+
+        // The first valid part fixes the fragment-to-object sequence offset.
+        let mut offset = None;
+        assert!(h264_part_is_valid(&part, 60, &mut offset));
+        assert_eq!(offset, Some(1));
+        let next = test_fmp4_av_part(62, 1_374_420, &[500, 500], &[40]);
+        assert!(h264_part_is_valid(&next, 61, &mut offset));
+        // A part that belongs to another object fails the check.
+        assert!(!h264_part_is_valid(&next, 63, &mut offset));
+
+        // A truncated or extended part fails, and so does a lost byte of media.
+        assert!(!h264_part_is_valid(&part[..part.len() - 1], 60, &mut None));
+        let mut extended = part.clone();
+        extended.push(0);
+        assert!(!h264_part_is_valid(&extended, 60, &mut None));
+
+        // The video timeline comes from the track fragment decode time.
+        assert_eq!(
+            media_part_pts_ms(HlsAudioCodec::H264, &part, 60, 0, 0, 250).unwrap(),
+            15_021
+        );
+        assert_eq!(
+            media_part_duration_ms(HlsAudioCodec::H264, &part, 250).unwrap(),
+            250
+        );
+    }
+
+    #[test]
+    fn soundkit_opus_protection_selects_the_packet_contract() {
+        let encrypted = test_soundkit_opus_part(3);
+        let plain = test_plain_soundkit_opus_part(3, true);
+        let plain_without_crc = test_plain_soundkit_opus_part(3, false);
+
+        // The production contract is unchanged: encrypted packets only.
+        assert!(soundkit_opus_part_is_valid(
+            &encrypted,
+            5,
+            SoundkitOpusProtection::Encrypted
+        ));
+        assert!(!soundkit_opus_part_is_valid(
+            &plain,
+            5,
+            SoundkitOpusProtection::Encrypted
+        ));
+
+        // The qualification contract accepts plain packets with a CRC32 and
+        // nothing else.
+        assert!(soundkit_opus_part_is_valid(
+            &plain,
+            5,
+            SoundkitOpusProtection::Plain
+        ));
+        assert!(!soundkit_opus_part_is_valid(
+            &encrypted,
+            5,
+            SoundkitOpusProtection::Plain
+        ));
+        assert!(!soundkit_opus_part_is_valid(
+            &plain_without_crc,
+            5,
+            SoundkitOpusProtection::Plain
+        ));
+    }
+
+    #[test]
+    fn plain_soundkit_opus_part_rejects_any_changed_byte() {
+        let plain = test_plain_soundkit_opus_part(9, true);
+        for index in 0..plain.len() {
+            let mut corrupt = plain.clone();
+            corrupt[index] ^= 0x01;
+            assert!(
+                !soundkit_opus_part_is_valid(&corrupt, 5, SoundkitOpusProtection::Plain),
+                "a changed bit in byte {index} must fail validation"
+            );
+        }
+        // A truncated or extended part is never a whole number of packets.
+        assert!(!soundkit_opus_part_is_valid(
+            &plain[..plain.len() - 1],
+            5,
+            SoundkitOpusProtection::Plain
+        ));
+        let mut extended = plain.clone();
+        extended.push(0);
+        assert!(!soundkit_opus_part_is_valid(
+            &extended,
+            5,
+            SoundkitOpusProtection::Plain
+        ));
     }
 
     #[test]
@@ -5956,6 +8162,1073 @@ mod tests {
         assert!(validate_tail_bundle_entries(&[77, 78], &wrong_sequence, Some(9), 0, 1).is_err());
     }
 
+    const FIVE_MS: EpochGeometry = EpochGeometry { samples: 240 };
+
+    #[test]
+    fn epochs_leave_on_absolute_deadlines_of_their_size() {
+        let session_id = 1_700_000_000_005_000_000;
+        assert_eq!(epoch_deadline_ns(session_id, 0, FIVE_MS), session_id);
+        assert_eq!(
+            epoch_deadline_ns(session_id, 1, FIVE_MS),
+            session_id + 5_000_000
+        );
+        // The deadline of an epoch is the capture time the receivers count:
+        // session id plus the epoch's pts.
+        for samples in [12, 24, 48, 120, 240, 7] {
+            let epoch = EpochGeometry::new(samples);
+            for epoch_id in [0, 1, 7, 200, 379_999] {
+                let pts_samples = epoch_id * u64::from(samples);
+                assert_eq!(
+                    epoch_deadline_ns(session_id, epoch_id, epoch),
+                    session_id + pts_samples * 1_000_000_000 / u64::from(SAMPLE_RATE)
+                );
+            }
+        }
+        assert_eq!(EpochGeometry::new(12).duration_ns(), 250_000);
+        assert_eq!(EpochGeometry::new(24).duration_ns(), 500_000);
+        assert_eq!(EpochGeometry::new(48).duration_ns(), 1_000_000);
+        assert_eq!(EpochGeometry::new(120).duration_ns(), 2_500_000);
+        // 4,000 epochs a second of 12 samples, 400 of 120.
+        assert_eq!(EpochGeometry::new(12).epochs_in(2), 8_000);
+        assert_eq!(EpochGeometry::new(120).epochs_in(10), 4_000);
+        assert_eq!(FIVE_MS.epochs_in(10), 2_000);
+    }
+
+    #[test]
+    fn the_spin_budget_is_a_quarter_of_a_small_epoch() {
+        assert_eq!(FIVE_MS.spin_budget_ns(), PRECISE_PACE_SPIN_NS);
+        assert_eq!(EpochGeometry::new(120).spin_budget_ns(), 300_000);
+        assert_eq!(EpochGeometry::new(48).spin_budget_ns(), 250_000);
+        assert_eq!(EpochGeometry::new(24).spin_budget_ns(), 125_000);
+        assert_eq!(EpochGeometry::new(12).spin_budget_ns(), 62_500);
+        // A 250 µs epoch sleeps most of its interval.
+        let epoch = EpochGeometry::new(12);
+        assert_eq!(
+            pace_step(0, epoch.duration_ns(), epoch.spin_budget_ns()),
+            PaceStep::Sleep(Duration::from_nanos(187_500))
+        );
+    }
+
+    #[test]
+    fn epoch_sizes_follow_the_payload() {
+        assert_eq!(ProbePayload::Pcm.epoch_samples(None).unwrap(), 48);
+        assert_eq!(ProbePayload::Flac.epoch_samples(None).unwrap(), 48);
+        assert_eq!(ProbePayload::Opus.epoch_samples(None).unwrap(), 48);
+        assert_eq!(ProbePayload::Pcm.epoch_samples(Some(12)).unwrap(), 12);
+        assert!(ProbePayload::Pcm.epoch_samples(Some(11)).is_err());
+        assert_eq!(ProbePayload::Flac.epoch_samples(Some(32)).unwrap(), 32);
+        assert!(ProbePayload::Flac.epoch_samples(Some(24)).is_err());
+        for samples in [48, 64, 72, 120, 240, 480, 960] {
+            assert_eq!(
+                ProbePayload::Opus.epoch_samples(Some(samples)).unwrap(),
+                samples
+            );
+        }
+        assert!(ProbePayload::Opus.epoch_samples(Some(96)).is_err());
+        assert!(ProbePayload::Opus.epoch_samples(Some(100)).is_err());
+        assert_eq!(effective_group_channels(ProbePayload::Opus, 8), 2);
+        assert_eq!(effective_group_channels(ProbePayload::Pcm, 8), 8);
+        assert_eq!(effective_group_channels(ProbePayload::Flac, 16), 8);
+    }
+
+    #[test]
+    fn precise_pacing_sleeps_then_spins_and_never_carries_lateness() {
+        let spin = PRECISE_PACE_SPIN_NS;
+        let deadline = 10_000_000_000;
+        assert_eq!(
+            pace_step(deadline - 5_000_000, deadline, spin),
+            PaceStep::Sleep(Duration::from_nanos(5_000_000 - PRECISE_PACE_SPIN_NS))
+        );
+        assert_eq!(
+            pace_step(deadline - PRECISE_PACE_SPIN_NS, deadline, spin),
+            PaceStep::Spin
+        );
+        assert_eq!(pace_step(deadline - 1, deadline, spin), PaceStep::Spin);
+        assert_eq!(pace_step(deadline, deadline, spin), PaceStep::Send);
+        assert_eq!(pace_step(deadline + 1, deadline, spin), PaceStep::Send);
+
+        // A stall of 23 ms during epoch 3: epochs 4..=7 are due at once and
+        // epoch 8 is on its own deadline again, not 23 ms later.
+        let session_id = 1_000_000_000;
+        let woke_at = epoch_deadline_ns(session_id, 3, FIVE_MS) + 23_000_000;
+        for epoch_id in 4..=7 {
+            assert_eq!(
+                pace_step(
+                    woke_at,
+                    epoch_deadline_ns(session_id, epoch_id, FIVE_MS),
+                    spin
+                ),
+                PaceStep::Send
+            );
+        }
+        assert_eq!(
+            pace_step(woke_at, epoch_deadline_ns(session_id, 8, FIVE_MS), spin),
+            PaceStep::Sleep(Duration::from_nanos(2_000_000 - PRECISE_PACE_SPIN_NS))
+        );
+
+        let mut lateness = SendLateness::default();
+        lateness.record(100, 90, 130);
+        lateness.record(100, 150, 170);
+        assert_eq!(lateness.epochs, 2);
+        assert_eq!(lateness.first_datagram.values_ns(), [0, 50]);
+        assert_eq!(lateness.last_datagram.values_ns(), [30, 70]);
+    }
+
+    #[test]
+    fn lateness_of_a_long_run_is_bounded_and_keeps_its_maximum() {
+        let mut lateness = SendLateness::default();
+        let epochs = MAX_LATENCY_SAMPLES as u64 * 3;
+        for epoch_id in 0..epochs {
+            let late = if epoch_id == 17 {
+                9_000_000
+            } else {
+                epoch_id % 1_000
+            };
+            lateness.record(0, late, late + 10);
+        }
+        assert_eq!(lateness.epochs, epochs);
+        assert_eq!(lateness.first_datagram.count(), epochs as usize);
+        assert_eq!(
+            lateness.first_datagram.values_ns().len(),
+            MAX_LATENCY_SAMPLES
+        );
+        let summary = lateness.first_datagram.summary();
+        assert_eq!(summary.count, epochs as usize);
+        assert_eq!(summary.max, 9.0);
+    }
+
+    /// The groups the contributor recovers from the datagrams of `epochs`
+    /// epochs, after it has taken the SoundKit v2 framing off.
+    fn contributor_groups(
+        payload_kind: ProbePayload,
+        epoch_samples: u32,
+        epochs: u64,
+    ) -> Vec<DecodedMultichannelAudioGroup> {
+        let mut options = sine_source(1_700_000_000_000_000_000);
+        options.payload_kind = payload_kind;
+        options.epoch_samples = epoch_samples;
+        let mut encoder = EpochEncoder::new(&options).unwrap();
+        let transport = MultichannelAudioTransportAdapter::udp(65_535);
+        let mut receiver =
+            MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default());
+        let mut groups = Vec::new();
+        for epoch_id in 0..epochs {
+            for (datagram, _) in encoder.encode(epoch_id).unwrap() {
+                let payload = transport.payload(&datagram).unwrap();
+                for group in receiver.push_datagram(payload).unwrap().completed_groups {
+                    groups
+                        .push(av_contrib::soundkit_v2::terminalize_soundkit_group(group).unwrap());
+                }
+            }
+        }
+        groups
+    }
+
+    #[test]
+    fn opus_epochs_reach_the_contributor_as_opus_groups() {
+        // 1, 1.33 and 1.5 ms Opus Custom (signalling byte on) and 2.5 ms
+        // standard Opus.
+        for frame in [48_u32, 64, 72, 120] {
+            let groups = contributor_groups(ProbePayload::Opus, frame, 8);
+            assert_eq!(groups.len(), 8);
+            let mut decoder = new_lane_opus_decoder(SAMPLE_RATE, 2, frame).unwrap();
+            let custom = av_contrib::opus_custom::is_custom_opus_frame(SAMPLE_RATE, frame);
+            assert_eq!(custom, frame < 120);
+            for (epoch_id, group) in groups.iter().enumerate() {
+                assert_eq!(group.payload_kind, AudioPayloadKind::Opus);
+                assert_eq!(group.frame_count, frame);
+                assert_eq!(group.pts_samples, epoch_id as u64 * u64::from(frame));
+                assert_eq!(group.channel_count, 2);
+                // One SoundKit v2 Opus packet of one CELT frame, framed as
+                // the DAW source frames it.
+                let stream =
+                    av_contrib::soundkit_v2::SoundKitV2StreamRef::parse(&group.payload, true)
+                        .unwrap();
+                assert_eq!(stream.packets.len(), 1);
+                let header = &stream.packets[0].header;
+                assert_eq!(header.encoding(), &EncodingFlag::Opus);
+                assert_eq!(header.frame_count(), frame);
+                assert_eq!(header.bits_per_sample(), 0);
+                assert_eq!(header.id(), Some(epoch_id as u64));
+                assert!(!header.is_encrypted());
+                let packet = stream.packets[0].payload;
+                if custom {
+                    // CBR at the lane's 320 kb/s, signalling byte included
+                    // (bit 2: stereo).
+                    assert_eq!(
+                        packet.len(),
+                        (320_000 * frame as usize + 4 * 48_000) / (8 * 48_000)
+                    );
+                    assert_eq!(packet[0] & 0x04, 0x04);
+                } else {
+                    assert!(packet[0] & 0x80 != 0, "CELT-only TOC");
+                }
+                let mut pcm = vec![0_i16; frame as usize * 2];
+                let decoded = decoder.decode_i16(packet, &mut pcm, false).unwrap();
+                assert_eq!(decoded, frame as usize);
+            }
+        }
+    }
+
+    fn plain_consumer(expected_frame_samples: Option<u32>) -> SoundKitOpusConsumer {
+        SoundKitOpusConsumer::plain(OpusConsumerOptions {
+            first_sequence: 0,
+            decoded_pcm_output: None,
+            reference_pcm_s16le: None,
+            reference_leading_silence_frames: 0,
+            reference_start_offset_ms: 0,
+            reference_window_ms: 0,
+            expected_frame_samples,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn consumer_decodes_plain_custom_and_standard_parts() {
+        for (frame, mode) in [
+            (48_u32, "custom"),
+            (64, "custom"),
+            (120, "standard"),
+            (240, "standard"),
+        ] {
+            let mut consumer = plain_consumer(Some(frame));
+            for (sequence, group) in contributor_groups(ProbePayload::Opus, frame, 40)
+                .iter()
+                .enumerate()
+            {
+                // A whole-millisecond frame is a valid part of its length.
+                if frame % 48 == 0 {
+                    assert!(soundkit_opus_part_is_valid(
+                        &group.payload,
+                        u64::from(frame / 48),
+                        SoundkitOpusProtection::Plain
+                    ));
+                }
+                consumer.push_part(sequence as u64, &group.payload).unwrap();
+            }
+            let report = consumer.finish().unwrap();
+            assert_eq!(report.protection, "plain");
+            assert_eq!(report.opus_frame_samples, vec![frame]);
+            assert_eq!(report.opus_mode, Some(mode));
+            assert_eq!(report.soundkit_v2_packets, 40);
+            assert_eq!(report.plain_packets, 40);
+            assert_eq!(report.decoded_opus_packets, 40);
+            assert_eq!(report.decoded_pcm_frames, 40 * u64::from(frame));
+            assert!(report.waveform_verified, "{report:?}");
+        }
+
+        // A part of another frame size fails the expected-frame check.
+        let mut consumer = plain_consumer(Some(48));
+        let groups = contributor_groups(ProbePayload::Opus, 120, 1);
+        let error = consumer.push_part(0, &groups[0].payload).unwrap_err();
+        assert!(format!("{error:#}").contains("--expected-opus-frame-samples is 48"));
+
+        let mut frames = OpusFrameObservation::new(Some(48));
+        let custom = contributor_groups(ProbePayload::Opus, 48, 1);
+        assert!(frames.observe(HlsAudioCodec::SoundkitOpus, &custom[0].payload));
+        assert!(!frames.observe(HlsAudioCodec::SoundkitOpus, &groups[0].payload));
+        let report = frames.report();
+        assert_eq!(report.opus_frame_samples, vec![48, 120]);
+        assert_eq!(report.opus_mode, Some("mixed"));
+        assert_eq!(report.opus_frame_samples_mismatched_parts, 1);
+    }
+
+    #[test]
+    fn one_ms_custom_packets_split_into_one_and_five_ms_parts() {
+        let groups = contributor_groups(ProbePayload::Opus, 48, 10);
+        let mut body = Vec::new();
+        for group in &groups {
+            body.extend_from_slice(&group.payload);
+        }
+        let one_ms = split_soundkit_opus_parts(&body, 1).unwrap();
+        assert_eq!(one_ms.len(), 10);
+        for (part, group) in one_ms.iter().zip(&groups) {
+            assert_eq!(*part, group.payload.as_ref());
+            assert!(soundkit_opus_part_is_valid(
+                part,
+                1,
+                SoundkitOpusProtection::Plain
+            ));
+            assert!(!soundkit_opus_part_is_valid(
+                part,
+                1,
+                SoundkitOpusProtection::Encrypted
+            ));
+        }
+        let five_ms = split_soundkit_opus_parts(&body, 5).unwrap();
+        assert_eq!(five_ms.len(), 2);
+        for part in five_ms {
+            assert!(soundkit_opus_part_is_valid(
+                part,
+                5,
+                SoundkitOpusProtection::Plain
+            ));
+            assert_eq!(soundkit_v2_frame_counts(part), vec![48; 5]);
+        }
+        // 1.33 ms frames fill 4 ms parts (three frames) but not 5 ms parts.
+        let groups = contributor_groups(ProbePayload::Opus, 64, 6);
+        let body = groups
+            .iter()
+            .flat_map(|group| group.payload.iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(split_soundkit_opus_parts(&body, 4).unwrap().len(), 2);
+        assert!(split_soundkit_opus_parts(&body, 5).is_err());
+    }
+
+    #[test]
+    fn small_lossless_epochs_carry_their_exact_sample_counts() {
+        for (payload, samples) in [
+            (ProbePayload::Pcm, 12),
+            (ProbePayload::Pcm, 24),
+            (ProbePayload::Pcm, 48),
+            (ProbePayload::Flac, 32),
+            (ProbePayload::Flac, 48),
+        ] {
+            let groups = contributor_groups(payload, samples, 4);
+            assert_eq!(groups.len(), 4, "{payload:?} {samples}");
+            for (epoch_id, group) in groups.iter().enumerate() {
+                assert_eq!(group.frame_count, samples);
+                assert_eq!(group.pts_samples, epoch_id as u64 * u64::from(samples));
+                if payload == ProbePayload::Pcm {
+                    assert_eq!(group.payload_kind, AudioPayloadKind::Pcm);
+                    assert_eq!(group.payload.len(), samples as usize * 2 * 3);
+                } else {
+                    assert_eq!(group.payload_kind, AudioPayloadKind::Flac);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn precise_sender_keeps_quarter_millisecond_epochs_on_their_deadlines() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let target = receiver.local_addr().unwrap();
+        // Read while the sender sends: 800 datagrams overflow a default
+        // socket buffer that nobody drains.
+        let reader = std::thread::spawn(move || {
+            let mut buffer = [0_u8; 2_048];
+            let mut received = 0_u64;
+            while receiver.recv_from(&mut buffer).is_ok() {
+                received += 1;
+            }
+            received
+        });
+        let epochs = 400;
+        let mut options = sine_source(now_unix_ns().unwrap() + 20_000_000);
+        options.epoch_samples = 12;
+        let session_id = options.session_id;
+        let epoch = EpochGeometry::new(12);
+        let SendOutcome {
+            encoder, lateness, ..
+        } = send_precise_paced(
+            options,
+            &[target],
+            epochs,
+            &AtomicBool::new(false),
+            &NO_HARDENING,
+            None,
+        )
+        .unwrap();
+        let finished = now_unix_ns().unwrap();
+        assert_eq!(lateness.epochs, epochs);
+        // 400 epochs of 250 µs: 100 ms, ending on the last deadline.
+        let last = epoch_deadline_ns(session_id, epochs - 1, epoch);
+        assert_eq!(last - session_id, 99_750_000);
+        assert!(finished >= last);
+        assert!(finished < last + 50_000_000);
+        assert_eq!(
+            reader.join().unwrap(),
+            encoder.source_datagrams + encoder.repair_datagrams
+        );
+        // Every epoch left close to its deadline: the pacer did not fall
+        // behind 4,000 epochs a second.
+        let summary = lateness.first_datagram.summary();
+        assert!(summary.p50 < 1.0, "p50 {} ms", summary.p50);
+    }
+
+    #[test]
+    fn precise_sender_sends_every_epoch_on_its_deadline() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let target = receiver.local_addr().unwrap();
+        let epochs = 20;
+        let options = EpochSourceOptions {
+            session_id: now_unix_ns().unwrap() + 20_000_000,
+            payload_kind: ProbePayload::Pcm,
+            epoch_samples: 240,
+            opus_bitrate: PROBE_OPUS_BITRATE,
+            channels: 2,
+            group_channels: 8,
+            signal: ProbeSignal::Sine,
+            pcm_s24le_file: None,
+            group_id: 0,
+            repair_percent: 12,
+            min_repair_symbols: 1,
+        };
+        let session_id = options.session_id;
+        let SendOutcome {
+            encoder, lateness, ..
+        } = send_precise_paced(
+            options,
+            &[target],
+            epochs,
+            &AtomicBool::new(false),
+            &NO_HARDENING,
+            None,
+        )
+        .unwrap();
+        let finished = now_unix_ns().unwrap();
+        assert_eq!(lateness.epochs, epochs);
+        // The run ends with the last deadline, not later by the sum of the
+        // per-epoch lateness.
+        assert!(finished >= epoch_deadline_ns(session_id, epochs - 1, FIVE_MS));
+        assert!(finished < epoch_deadline_ns(session_id, epochs - 1, FIVE_MS) + 50_000_000);
+        let datagrams = encoder.source_datagrams + encoder.repair_datagrams;
+        assert!(encoder.source_datagrams >= epochs);
+        let mut buffer = [0_u8; 2_048];
+        for _ in 0..datagrams {
+            receiver.recv_from(&mut buffer).unwrap();
+        }
+    }
+
+    /// A sender that leaves its thread and the test process as they are.
+    const NO_HARDENING: PacerHardening = PacerHardening {
+        realtime_priority: 0,
+        pace_cpu: None,
+        mlock: false,
+        preroll_epochs: 0,
+    };
+
+    /// A loopback receiver and its address.
+    fn loopback_receiver() -> (std::net::UdpSocket, SocketAddr) {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let address = receiver.local_addr().unwrap();
+        (receiver, address)
+    }
+
+    /// Every datagram waiting at `receiver`, in arrival order.
+    fn drain(receiver: &std::net::UdpSocket) -> Vec<Vec<u8>> {
+        let mut buffer = [0_u8; 2_048];
+        let mut datagrams = Vec::new();
+        while let Ok((len, _)) = receiver.recv_from(&mut buffer) {
+            datagrams.push(buffer[..len].to_vec());
+        }
+        datagrams
+    }
+
+    /// The datagrams of the first `epochs` epochs of `options`' stream.
+    fn stream_datagrams(options: &EpochSourceOptions, epochs: u64) -> Vec<Vec<u8>> {
+        let mut encoder = EpochEncoder::new(options).unwrap();
+        (0..epochs)
+            .flat_map(|epoch_id| encoder.encode(epoch_id).unwrap())
+            .map(|(datagram, _)| datagram.to_vec())
+            .collect()
+    }
+
+    fn one_ms_pcm(session_id: u64) -> EpochSourceOptions {
+        EpochSourceOptions {
+            epoch_samples: 48,
+            ..sine_source(session_id)
+        }
+    }
+
+    #[test]
+    fn two_targets_receive_identical_datagram_sequences() {
+        let (first, first_address) = loopback_receiver();
+        let (second, second_address) = loopback_receiver();
+        let epochs = 40;
+        let session_id = now_unix_ns().unwrap() + 10_000_000;
+        let expected = stream_datagrams(&one_ms_pcm(session_id), epochs);
+        let SendOutcome {
+            encoder,
+            lateness,
+            targets,
+            ..
+        } = send_precise_paced(
+            one_ms_pcm(session_id),
+            &[first_address, second_address],
+            epochs,
+            &AtomicBool::new(false),
+            &NO_HARDENING,
+            None,
+        )
+        .unwrap();
+        assert_eq!(lateness.epochs, epochs);
+        // One encoder: both targets get the stream's datagrams, byte for
+        // byte and in the stream's order.
+        let at_first = drain(&first);
+        let at_second = drain(&second);
+        assert_eq!(at_first, expected);
+        assert_eq!(at_second, expected);
+        // The stream's counts are of the stream, once; each target has its own.
+        let stream = encoder.source_datagrams + encoder.repair_datagrams;
+        let bytes = expected.iter().map(Vec::len).sum::<usize>() as u64;
+        assert_eq!(stream, expected.len() as u64);
+        assert_eq!(encoder.wire_bytes, bytes);
+        let reports = targets
+            .into_iter()
+            .map(TargetCounts::report)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reports,
+            [first_address, second_address].map(|target| TargetReport {
+                target,
+                datagrams: stream,
+                wire_bytes: bytes,
+                errors: 0,
+                last_error: None,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn the_tokio_sender_feeds_every_target_too() {
+        let (first, first_address) = loopback_receiver();
+        let (second, second_address) = loopback_receiver();
+        let epochs = 20;
+        let session_id = now_unix_ns().unwrap() + 10_000_000;
+        let expected = stream_datagrams(&one_ms_pcm(session_id), epochs);
+        let SendOutcome { targets, .. } = send_tokio_paced(
+            one_ms_pcm(session_id),
+            &[first_address, second_address],
+            epochs,
+            &AtomicBool::new(false),
+            &NO_HARDENING,
+        )
+        .await
+        .unwrap();
+        assert_eq!(drain(&first), expected);
+        assert_eq!(drain(&second), expected);
+        for counts in targets {
+            assert_eq!(counts.datagrams, expected.len() as u64);
+            assert_eq!(counts.errors, 0);
+        }
+    }
+
+    #[test]
+    fn a_refused_target_does_not_stop_the_other() {
+        let (live, live_address) = loopback_receiver();
+        // A port that nothing listens on: the kernel answers each datagram
+        // with "port unreachable", and the next send to it is refused.
+        let refused_address = loopback_receiver().1;
+        let epochs = 40;
+        let session_id = now_unix_ns().unwrap() + 10_000_000;
+        let expected = stream_datagrams(&one_ms_pcm(session_id), epochs);
+        // The refused target first: its failures come before the live
+        // target's send of every datagram.
+        let SendOutcome {
+            lateness, targets, ..
+        } = send_precise_paced(
+            one_ms_pcm(session_id),
+            &[refused_address, live_address],
+            epochs,
+            &AtomicBool::new(false),
+            &NO_HARDENING,
+            None,
+        )
+        .unwrap();
+        assert_eq!(lateness.epochs, epochs);
+        assert_eq!(drain(&live), expected);
+        let [refused, live] = <[TargetCounts; 2]>::try_from(targets).unwrap();
+        assert_eq!(live.datagrams, expected.len() as u64);
+        assert_eq!(live.errors, 0);
+        assert!(refused.errors > 0, "no refusal was counted");
+        assert_eq!(
+            refused.last_error.as_ref().map(io::Error::kind),
+            Some(io::ErrorKind::ConnectionRefused)
+        );
+        // Every datagram was tried for the refused target as well.
+        assert!(refused.datagrams + refused.errors >= expected.len() as u64);
+        let report = refused.report();
+        assert_eq!(report.target, refused_address);
+        assert!(report.last_error.is_some());
+    }
+
+    #[test]
+    fn a_failed_send_is_booked_to_its_target_and_tried_again_only_after_an_icmp_report() {
+        let target: SocketAddr = "192.0.2.7:27100".parse().unwrap();
+        let mut counts = TargetCounts::new(target);
+        assert_eq!(counts.book(Ok(300), 300, true), AfterSend::Next);
+        assert_eq!(
+            (counts.datagrams, counts.wire_bytes, counts.errors),
+            (1, 300, 0)
+        );
+        // An ICMP report about an earlier datagram: this one goes again,
+        // once.
+        let icmp_errnos = [
+            libc::ECONNREFUSED,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::EHOSTDOWN,
+            #[cfg(target_os = "linux")]
+            libc::ENONET,
+        ];
+        for errno in icmp_errnos {
+            let reported = || Err(io::Error::from_raw_os_error(errno));
+            assert_eq!(
+                counts.book(reported(), 300, true),
+                AfterSend::Again,
+                "{errno}"
+            );
+            assert_eq!(
+                counts.book(reported(), 300, false),
+                AfterSend::Next,
+                "{errno}"
+            );
+        }
+        let icmp_errors = icmp_errnos.len() as u64 * 2;
+        assert_eq!((counts.datagrams, counts.errors), (1, icmp_errors));
+        // Any other failure is counted and the sender moves on.
+        let full = Err(io::Error::from_raw_os_error(libc::ENOBUFS));
+        assert_eq!(counts.book(full, 300, true), AfterSend::Next);
+        assert_eq!(counts.book(Ok(120), 300, true), AfterSend::Next);
+        assert_eq!(
+            (counts.datagrams, counts.wire_bytes, counts.errors),
+            (1, 300, icmp_errors + 2)
+        );
+        let report = counts.report();
+        assert_eq!(report.errors, icmp_errors + 2);
+        assert_eq!(
+            report.last_error.as_deref(),
+            Some("partial AEP1 datagram send: 120 of 300")
+        );
+    }
+
+    #[test]
+    fn the_send_target_is_repeatable_and_needed() {
+        let parse = |targets: &[&str]| {
+            let mut args = vec!["aep1-48k-probe", "send"];
+            for target in targets {
+                args.extend(["--target", target]);
+            }
+            Args::try_parse_from(args)
+        };
+        assert!(parse(&[]).is_err());
+        for count in 1..=3 {
+            let given = ["10.77.1.6:27100", "10.77.1.7:27100", "[::1]:27100"];
+            let Command::Send { targets, .. } = parse(&given[..count]).unwrap().command else {
+                panic!("not a send command");
+            };
+            let expected = given[..count]
+                .iter()
+                .map(|target| target.parse().unwrap())
+                .collect::<Vec<SocketAddr>>();
+            assert_eq!(targets, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_target_given_twice_is_refused_before_anything_is_sent() {
+        let (receiver, target) = loopback_receiver();
+        let result = send(SendOptions {
+            targets: vec![target, target],
+            duration_seconds: 1,
+            session_id: None,
+            payload_kind: ProbePayload::Pcm,
+            epoch_samples: None,
+            opus_bitrate: PROBE_OPUS_BITRATE,
+            channels: 2,
+            group_channels: 8,
+            signal: ProbeSignal::Sine,
+            pcm_s24le_file: None,
+            group_id: 0,
+            repair_percent: 12,
+            min_repair_symbols: 1,
+            pace: SendPace::Precise,
+            lateness_journal: None,
+            lateness_journal_us: DEFAULT_LATE_THRESHOLD_US,
+            hardening: NO_HARDENING,
+        })
+        .await;
+        let error = result.err().expect("a repeated target was accepted");
+        assert!(error.to_string().contains("given twice"), "{error}");
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        assert!(drain(&receiver).is_empty());
+    }
+
+    #[test]
+    fn the_sender_s_hardening_flags_have_their_defaults() {
+        let parse = |extra: &[&str]| {
+            let mut args = vec!["aep1-48k-probe", "send", "--target", "10.77.1.6:27100"];
+            args.extend(extra);
+            match Args::try_parse_from(args).map(|args| args.command) {
+                Ok(Command::Send {
+                    lateness_journal,
+                    lateness_journal_us,
+                    realtime_priority,
+                    pace_cpu,
+                    mlock,
+                    preroll_epochs,
+                    ..
+                }) => Ok((
+                    lateness_journal,
+                    lateness_journal_us,
+                    PacerHardening {
+                        realtime_priority,
+                        pace_cpu,
+                        mlock,
+                        preroll_epochs,
+                    },
+                )),
+                Ok(_) => panic!("not a send command"),
+                Err(error) => Err(error.to_string()),
+            }
+        };
+        assert_eq!(
+            parse(&[]).unwrap(),
+            (
+                None,
+                500,
+                PacerHardening {
+                    realtime_priority: 20,
+                    pace_cpu: None,
+                    mlock: true,
+                    preroll_epochs: 200,
+                }
+            )
+        );
+        assert_eq!(
+            parse(&[
+                "--lateness-journal",
+                "/run/aep1-late.ndjson",
+                "--lateness-journal-us",
+                "250",
+                "--realtime-priority",
+                "0",
+                "--pace-cpu",
+                "3",
+                "--mlock",
+                "false",
+                "--preroll-epochs",
+                "0",
+            ])
+            .unwrap(),
+            (
+                Some(PathBuf::from("/run/aep1-late.ndjson")),
+                250,
+                PacerHardening {
+                    realtime_priority: 0,
+                    pace_cpu: Some(3),
+                    mlock: false,
+                    preroll_epochs: 0,
+                }
+            )
+        );
+        // SCHED_FIFO has priorities 1 to 99.
+        assert!(parse(&["--realtime-priority", "100"]).is_err());
+        // Encoding an epoch before its samples exist is not offered.
+        assert!(parse(&["--encode-at", "ahead"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_journal_and_the_pace_cpu_need_the_precise_pacer() {
+        fn tokio_paced(
+            lateness_journal: Option<&Path>,
+            pace_cpu: Option<usize>,
+        ) -> SendOptions<'_> {
+            SendOptions {
+                targets: vec!["127.0.0.1:9".parse().unwrap()],
+                duration_seconds: 1,
+                session_id: None,
+                payload_kind: ProbePayload::Pcm,
+                epoch_samples: None,
+                opus_bitrate: PROBE_OPUS_BITRATE,
+                channels: 2,
+                group_channels: 8,
+                signal: ProbeSignal::Sine,
+                pcm_s24le_file: None,
+                group_id: 0,
+                repair_percent: 12,
+                min_repair_symbols: 1,
+                pace: SendPace::Tokio,
+                lateness_journal,
+                lateness_journal_us: DEFAULT_LATE_THRESHOLD_US,
+                hardening: PacerHardening {
+                    pace_cpu,
+                    ..NO_HARDENING
+                },
+            }
+        }
+        // Both are refused before anything is created or sent.
+        let journal = Path::new("/nonexistent/aep1-late.ndjson");
+        let error = send(tokio_paced(Some(journal), None)).await.err().unwrap();
+        assert!(
+            error.to_string().contains("--lateness-journal needs"),
+            "{error}"
+        );
+        let error = send(tokio_paced(None, Some(1))).await.err().unwrap();
+        assert!(error.to_string().contains("--pace-cpu needs"), "{error}");
+    }
+
+    #[test]
+    fn preroll_leaves_the_stream_s_bytes_unchanged() {
+        let never = AtomicBool::new(false);
+        for (payload_kind, epoch_samples) in [
+            (ProbePayload::Pcm, 48),
+            (ProbePayload::Opus, 48),
+            (ProbePayload::Opus, 120),
+            (ProbePayload::Flac, 48),
+        ] {
+            let options = EpochSourceOptions {
+                payload_kind,
+                epoch_samples,
+                ..sine_source(now_unix_ns().unwrap() + 60_000_000_000)
+            };
+            let expected = stream_datagrams(&options, 12);
+            // The sender's order: its encoder exists, then the scratch
+            // encoder runs and is dropped, then the stream starts.
+            let mut encoder = EpochEncoder::new(&options).unwrap();
+            assert_eq!(
+                preroll(&options, &encoder.pcm_source, 200, &never).unwrap(),
+                200
+            );
+            let after = (0..12)
+                .flat_map(|epoch_id| encoder.encode(epoch_id).unwrap())
+                .map(|(datagram, _)| datagram.to_vec())
+                .collect::<Vec<_>>();
+            assert_eq!(after, expected, "{payload_kind:?} {epoch_samples}");
+        }
+        // No preroll into the session's start, and none when asked to stop.
+        let sine = PcmSource::Generated(ProbeSignal::Sine);
+        let near = sine_source(now_unix_ns().unwrap() + PREROLL_MARGIN_NS / 2);
+        assert_eq!(preroll(&near, &sine, 200, &never).unwrap(), 0);
+        let far = sine_source(now_unix_ns().unwrap() + 60_000_000_000);
+        assert_eq!(
+            preroll(&far, &sine, 200, &AtomicBool::new(true)).unwrap(),
+            0
+        );
+        assert_eq!(preroll(&far, &sine, 0, &never).unwrap(), 0);
+    }
+
+    /// The preroll runs on the pacing thread, after mlockall: it reads the
+    /// stream's PCM from memory, never the file a second time.
+    #[test]
+    fn the_preroll_reads_the_stream_s_pcm_and_not_the_file() {
+        let path =
+            std::env::temp_dir().join(format!("aep1-probe-preroll-{}.s24le", std::process::id()));
+        // 0.1 s of stereo s24le that is not the probe's own signal.
+        let pcm = (0..4_800 * 2 * 3)
+            .map(|index| (index * 7 % 251) as u8)
+            .collect::<Vec<_>>();
+        std::fs::write(&path, &pcm).unwrap();
+        let options = EpochSourceOptions {
+            epoch_samples: 48,
+            pcm_s24le_file: Some(path.clone()),
+            ..sine_source(now_unix_ns().unwrap() + 60_000_000_000)
+        };
+        let expected = stream_datagrams(&options, 12);
+        let mut encoder = EpochEncoder::new(&options).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let never = AtomicBool::new(false);
+        assert_eq!(
+            preroll(&options, &encoder.pcm_source, 200, &never).unwrap(),
+            200
+        );
+        let after = (0..12)
+            .flat_map(|epoch_id| encoder.encode(epoch_id).unwrap())
+            .map(|(datagram, _)| datagram.to_vec())
+            .collect::<Vec<_>>();
+        assert_eq!(after, expected);
+        // The scratch encoder shared the bytes, and they are freed with
+        // the stream's encoder alone.
+        let PcmSource::File(file) = &encoder.pcm_source else {
+            panic!("the stream reads its file");
+        };
+        assert_eq!(Arc::strong_count(&file.bytes), 1);
+    }
+
+    #[test]
+    fn a_sender_that_starts_behind_journals_each_overdue_epoch() {
+        let (_receiver, target) = loopback_receiver();
+        let path =
+            std::env::temp_dir().join(format!("aep1-probe-late-{}.ndjson", std::process::id()));
+        let journal = PacingJournal::create(&path, DEFAULT_LATE_THRESHOLD_US).unwrap();
+        let recorder = journal.recorder();
+        // The session began 30 ms ago: epochs 0 to 29 are overdue when the
+        // pacer starts and leave at once, each 1 ms less late than the one
+        // before; the later epochs are on their own deadlines.
+        let behind_us = 30_000;
+        let session_id = now_unix_ns().unwrap() - behind_us * 1_000;
+        let epochs = 60;
+        let SendOutcome {
+            lateness, pacer, ..
+        } = send_precise_paced(
+            one_ms_pcm(session_id),
+            &[target],
+            epochs,
+            &AtomicBool::new(false),
+            &PacerHardening {
+                preroll_epochs: 200,
+                ..NO_HARDENING
+            },
+            Some(&recorder),
+        )
+        .unwrap();
+        drop(recorder);
+        let totals = journal.finish().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(lateness.epochs, epochs);
+        // A session already under way gets no preroll, and a sender that
+        // asked for nothing got nothing.
+        assert_eq!(pacer, PacerOutcome::default());
+        assert_eq!(totals.epochs, epochs);
+        assert_eq!(totals.dropped, 0);
+        let lines = text
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect::<Vec<_>>();
+        let late = lines
+            .iter()
+            .filter(|line| line["kind"] == "late")
+            .map(|line| (line["epoch"].as_u64().unwrap(), line))
+            .collect::<HashMap<_, _>>();
+        assert_eq!(late.len() as u64, totals.late_lines);
+        for epoch_id in 0..25_u64 {
+            let line = late
+                .get(&epoch_id)
+                .unwrap_or_else(|| panic!("no late line for epoch {epoch_id}"));
+            let overdue_us = behind_us - epoch_id * 1_000;
+            assert_eq!(line["deadline_us"], session_id / 1_000 + epoch_id * 1_000);
+            // The wait ended late by what the epoch was overdue, and the
+            // first datagram left after that.
+            let woke_late_us = line["woke_late_us"].as_u64().unwrap();
+            let late_first_us = line["late_first_us"].as_u64().unwrap();
+            assert!(woke_late_us >= overdue_us, "epoch {epoch_id}: {line}");
+            assert!(late_first_us >= woke_late_us, "epoch {epoch_id}: {line}");
+            assert!(line["late_last_us"].as_u64().unwrap() >= late_first_us);
+        }
+        let seconds = lines
+            .iter()
+            .filter(|line| line["kind"] == "sec")
+            .collect::<Vec<_>>();
+        assert_eq!(seconds.len() as u64, totals.sec_lines);
+        assert_eq!(
+            seconds
+                .iter()
+                .map(|line| line["epochs"].as_u64().unwrap())
+                .sum::<u64>(),
+            epochs
+        );
+        assert!(
+            seconds
+                .iter()
+                .map(|line| line["over_5ms"].as_u64().unwrap())
+                .sum::<u64>()
+                >= 25
+        );
+    }
+
+    fn sine_source(session_id: u64) -> EpochSourceOptions {
+        EpochSourceOptions {
+            session_id,
+            payload_kind: ProbePayload::Pcm,
+            epoch_samples: 240,
+            opus_bitrate: PROBE_OPUS_BITRATE,
+            channels: 2,
+            group_channels: 8,
+            signal: ProbeSignal::Sine,
+            pcm_s24le_file: None,
+            group_id: 0,
+            repair_percent: 12,
+            min_repair_symbols: 1,
+        }
+    }
+
+    #[test]
+    fn precise_sender_stops_when_asked_and_keeps_what_it_sent() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = receiver.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let session_id = now_unix_ns().unwrap() + 10_000_000;
+        let flag = Arc::clone(&stop);
+        let stopper = std::thread::spawn(move || {
+            // About ten epochs in, as a SIGTERM from the harness would.
+            std::thread::sleep(Duration::from_millis(60));
+            flag.store(true, AtomicOrdering::Release);
+        });
+        let started = Instant::now();
+        let SendOutcome { lateness, .. } = send_precise_paced(
+            sine_source(session_id),
+            &[target],
+            200_000,
+            &stop,
+            &NO_HARDENING,
+            None,
+        )
+        .unwrap();
+        stopper.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let sent = lateness.epochs as usize;
+        assert!((1..200_000).contains(&sent), "{sent} epochs");
+        assert_eq!(lateness.last_datagram.count(), sent);
+
+        // A stop during the wait for the session id ends the wait.
+        let stop = AtomicBool::new(true);
+        let far = now_unix_ns().unwrap() + 30_000_000_000;
+        let SendOutcome { lateness, .. } =
+            send_precise_paced(sine_source(far), &[target], 10, &stop, &NO_HARDENING, None)
+                .unwrap();
+        assert_eq!(lateness.epochs, 0);
+    }
+
+    #[tokio::test]
+    async fn tokio_sender_reads_its_source_before_the_session_starts() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = receiver.local_addr().unwrap();
+        // A missing PCM file fails at once, not after the wait for a session
+        // id 30 s away: the source is read before the wait, as it always was.
+        let mut options = sine_source(now_unix_ns().unwrap() + 30_000_000_000);
+        options.pcm_s24le_file = Some(PathBuf::from("/nonexistent/aep1-probe-audio.s24le"));
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_tokio_paced(
+                options,
+                &[target],
+                10,
+                &AtomicBool::new(false),
+                &NO_HARDENING,
+            ),
+        )
+        .await
+        .expect("the tokio sender waited for the session before reading its source");
+        assert!(result.is_err());
+
+        // With the source ready, the stop flag ends the run.
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            flag.store(true, AtomicOrdering::Release);
+        });
+        let session_id = now_unix_ns().unwrap() + 10_000_000;
+        let SendOutcome { lateness, .. } = tokio::time::timeout(
+            Duration::from_secs(5),
+            send_tokio_paced(
+                sine_source(session_id),
+                &[target],
+                200_000,
+                &stop,
+                &NO_HARDENING,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let sent = lateness.epochs as usize;
+        assert!((1..200_000).contains(&sent), "{sent} epochs");
+    }
+
     #[test]
     fn percentile_summary_is_deterministic() {
         let summary = percentiles_ms(vec![1_000_000, 2_000_000, 3_000_000, 4_000_000]);
@@ -5966,6 +9239,16 @@ mod tests {
         assert_eq!(summary.p95, 4.0);
         assert_eq!(summary.p99, 4.0);
         assert_eq!(summary.max, 4.0);
+    }
+
+    #[test]
+    fn the_version_names_the_probe_the_commit_and_the_time() {
+        let error = Args::try_parse_from(["aep1-48k-probe", "--version"]).unwrap_err();
+        assert_eq!(error.kind(), clap::error::ErrorKind::DisplayVersion);
+        assert_eq!(
+            error.to_string(),
+            format!("aep1-48k-probe {}\n", av_contrib::build::VERSION)
+        );
     }
 
     #[test]
@@ -6002,6 +9285,23 @@ mod tests {
         assert_eq!(coverage.first_pts_ms(), Some(0));
         assert_eq!(coverage.last_pts_ms(), Some((expected_parts - 1) * 5));
         assert_eq!(coverage.non_contiguous_pts(), 1);
+    }
+
+    #[test]
+    fn expected_epochs_follow_the_sender_epoch() {
+        let mut state = ReceiveFormatState::new(&[ReceiveAudioFormat::Pcm]).unwrap();
+        // Nothing to go by: the old 5 ms epochs.
+        assert_eq!(state.expected_epochs(10, None), 2_000);
+        // 1 ms epochs: 1,000 a second, so 50% loss is 5,000 missing in 10 s,
+        // where 5 ms counting read 0.
+        state.epoch_frames = Some(48);
+        assert_eq!(state.expected_epochs(10, None), 10_000);
+        // 0.25 ms and 2.5 ms epochs, and a setting that wins.
+        state.epoch_frames = Some(12);
+        assert_eq!(state.expected_epochs(10, None), 40_000);
+        assert_eq!(state.expected_epochs(10, Some(120)), 4_000);
+        assert!(receiver_epoch_note(240).is_none());
+        assert!(receiver_epoch_note(48).is_some_and(|note| note.contains("receive-udp")));
     }
 
     #[test]
@@ -6290,7 +9590,7 @@ mod tests {
             3,
         )
         .unwrap();
-        let group = source.group_s24le(1, 1, 2);
+        let group = source.group_s24le(1, FRAME_COUNT, 1, 2);
 
         assert_eq!(group.len(), FRAME_COUNT as usize * 2 * 3);
         assert_eq!(&group[..12], &[11, 11, 11, 12, 12, 12, 1, 1, 1, 2, 2, 2]);
@@ -6355,6 +9655,7 @@ mod tests {
                 },
                 1_001_000_000,
                 25,
+                &ReceiveWindow::new(1_000_000_000, 0, 10, 0),
             );
         }
 
@@ -6410,7 +9711,7 @@ mod tests {
 
     #[test]
     fn decorrelated_multichannel_signal_has_expected_s24le_geometry() {
-        let pcm = signal_s24le(0, 8, 16, ProbeSignal::Decorrelated);
+        let pcm = signal_s24le(0, FRAME_COUNT, 8, 16, ProbeSignal::Decorrelated);
         assert_eq!(pcm.len(), FRAME_COUNT as usize * 16 * 3);
     }
 

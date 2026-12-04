@@ -12,14 +12,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "access-unit"
-version = "0.1.3"
-source = "git+https://github.com/wavey-ai/access-unit.git#ae7aa5f0baa6c2827e17ce19319d57181bdb401a"
-dependencies = [
- "bytes",
-]
-
-[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -211,13 +203,14 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 name = "av-contrib"
 version = "0.1.0"
 dependencies = [
- "access-unit 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "access-unit",
  "anyhow",
+ "arc-swap",
  "async-trait",
  "av-hls",
  "av-traits",
  "av-upload-response",
- "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=a4461dc315a6b580d49b9484cb13de012b777650)",
+ "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa)",
  "base64",
  "bytes",
  "clap 4.6.3",
@@ -232,7 +225,8 @@ dependencies = [
  "media-capability",
  "media-object",
  "music-audio-session",
- "playlists 0.1.6 (registry+https://github.com/rust-lang/crates.io-index)",
+ "playlists 0.2.0",
+ "raptorq",
  "raptorq-datagram-fec",
  "raptorq-fec-transport",
  "relay-session",
@@ -246,9 +240,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "socket2 0.6.5",
- "soundkit",
+ "soundkit 0.13.3",
  "soundkit-flac",
- "soundkit-opus",
+ "soundkit-opus 0.13.3",
  "synchronized-stems-media",
  "talkback-media",
  "tokio",
@@ -260,6 +254,7 @@ dependencies = [
  "wavey-mpeg2ts-reader",
  "webpki-roots 1.0.9",
  "xcoder-quadra",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -299,11 +294,11 @@ source = "git+https://github.com/wavey-ai/av-rs.git?rev=fe1342454a6aad796066fd18
 [[package]]
 name = "av-upload-response"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=a4461dc315a6b580d49b9484cb13de012b777650#a4461dc315a6b580d49b9484cb13de012b777650"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa#29220c03f833da52d5d5beb80774f0146e7803fa"
 dependencies = [
  "anyhow",
  "async-trait",
- "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=a4461dc315a6b580d49b9484cb13de012b777650)",
+ "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa)",
  "base64",
  "bytes",
  "futures-util",
@@ -378,7 +373,7 @@ dependencies = [
 [[package]]
 name = "av-web-service"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=a4461dc315a6b580d49b9484cb13de012b777650#a4461dc315a6b580d49b9484cb13de012b777650"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa#29220c03f833da52d5d5beb80774f0146e7803fa"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -430,7 +425,7 @@ dependencies = [
 [[package]]
 name = "av-web-service-core"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=a4461dc315a6b580d49b9484cb13de012b777650#a4461dc315a6b580d49b9484cb13de012b777650"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa#29220c03f833da52d5d5beb80774f0146e7803fa"
 dependencies = [
  "bytes",
  "futures-core",
@@ -1736,7 +1731,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "system-configuration",
  "tokio",
  "tower-layer",
@@ -2053,15 +2048,6 @@ checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
  "windows-link",
-]
-
-[[package]]
-name = "libopus-rs"
-version = "0.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a634b0aceefbc10a498a403c596eba9f716e0bab602439035584e297417684d5"
-dependencies = [
- "wide",
 ]
 
 [[package]]
@@ -2442,7 +2428,7 @@ version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a079df8689d40f9bcecbdfea78f0b5af588637777078715ec24a7b2a48c565f"
 dependencies = [
- "access-unit 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "access-unit",
  "bytes",
  "chrono",
  "flate2",
@@ -2458,11 +2444,29 @@ name = "playlists"
 version = "0.1.6"
 source = "git+https://github.com/wavey-ai/playlists.git#e107101ec81ac580682331403fce30c7aba7ac63"
 dependencies = [
- "access-unit 0.1.3 (git+https://github.com/wavey-ai/access-unit.git)",
+ "access-unit",
  "arc-swap",
  "bytes",
  "chrono",
  "flate2",
+ "thiserror 1.0.69",
+ "tls-helpers 0.2.0",
+ "tokio",
+ "tracing",
+ "xxhash-rust",
+]
+
+[[package]]
+name = "playlists"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/playlists.git?rev=4ce6c033c148578877153e34df7091d3ede6eb36#4ce6c033c148578877153e34df7091d3ede6eb36"
+dependencies = [
+ "access-unit",
+ "arc-swap",
+ "bytes",
+ "chrono",
+ "flate2",
+ "media-object",
  "thiserror 1.0.69",
  "tls-helpers 0.2.0",
  "tokio",
@@ -2603,7 +2607,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls 0.23.42",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "thiserror 2.0.19",
  "tokio",
  "tracing",
@@ -2642,7 +2646,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.5",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -2800,6 +2804,7 @@ checksum = "4d4215fb79ef19442a0c71616aabb0715a386e6a16ed9031775ee3e3f20e7502"
 [[package]]
 name = "raptorq-datagram-fec"
 version = "0.1.6"
+source = "git+https://github.com/wavey-ai/raptor-fec.git?rev=b6e23355679270a18de0b889cb4e68229da8c10c#b6e23355679270a18de0b889cb4e68229da8c10c"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3034,12 +3039,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ropus"
+version = "0.12.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "80804dadbfa2851c95fe45ff9ae8f4328d6371fdc0d51b14740d49a8b41d3758"
+dependencies = [
+ "cc",
+ "wide",
+]
+
+[[package]]
 name = "rtmp-ingress"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19cc0de7cad709a7bfbf889c9cc9cebc46a9f879d555c1f48ba0a92244a9ff14"
 dependencies = [
- "access-unit 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "access-unit",
  "bytes",
  "chrono",
  "futures",
@@ -3549,30 +3564,55 @@ dependencies = [
 ]
 
 [[package]]
+name = "soundkit"
+version = "0.13.3"
+source = "git+https://github.com/wavey-ai/soundkit.git?branch=opus-custom-1ms#d0259d8675a5c6887934215236ffaf641f7be436"
+dependencies = [
+ "byteorder",
+ "bytes",
+ "chacha20poly1305",
+ "crc32fast",
+ "frame-header",
+ "serde",
+]
+
+[[package]]
 name = "soundkit-flac"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d32b6a8f310caabc9156ecf6ecef61cb2b9250d9ed7808c864d1441c83cafc9b"
 dependencies = [
- "access-unit 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "access-unit",
  "flacenc",
  "libc",
  "oxideav-core",
  "oxideav-flac",
- "soundkit",
+ "soundkit 0.12.3",
  "tracing",
 ]
 
 [[package]]
 name = "soundkit-opus"
-version = "0.12.3"
+version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95a30ce9412fdd5448f2fb9c4deeb13925279e658dcce221fc8edb2abb8b2714"
+checksum = "4beb90c88bb899ca949686f9f43c4605a9e09e76055ffd5c8f9cc5013435eda5"
 dependencies = [
  "frame-header",
- "libopus-rs",
- "soundkit",
+ "ropus",
+ "soundkit 0.12.3",
  "tracing",
+ "wide",
+]
+
+[[package]]
+name = "soundkit-opus"
+version = "0.13.3"
+source = "git+https://github.com/wavey-ai/soundkit.git?branch=opus-custom-1ms#d0259d8675a5c6887934215236ffaf641f7be436"
+dependencies = [
+ "frame-header",
+ "soundkit 0.13.3",
+ "tracing",
+ "wide",
 ]
 
 [[package]]
@@ -4370,13 +4410,12 @@ dependencies = [
 
 [[package]]
 name = "wavey-boxer"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08ade634d8b5d26d475c3d2ccc6a582479f97d988fe697a8de4060d08c95ac9d"
+version = "0.1.1"
+source = "git+https://github.com/wavey-ai/boxer.git?rev=ee90c8fe4cdb5e15c462f4532348e59e53bbe06e#ee90c8fe4cdb5e15c462f4532348e59e53bbe06e"
 dependencies = [
- "access-unit 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "access-unit",
  "bytes",
- "libopus-rs",
+ "soundkit-opus 0.13.0",
 ]
 
 [[package]]
