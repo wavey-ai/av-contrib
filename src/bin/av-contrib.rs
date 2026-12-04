@@ -6,6 +6,13 @@ use av_contrib::audio_epoch_hls::{
     DEFAULT_AUDIO_EPOCH_HLS_QUEUE_CAPACITY,
 };
 use av_contrib::class_lanes::{self, ClassSocketOptions};
+#[cfg(feature = "srt-ingest")]
+use av_contrib::edge_auth_ingest::EdgeAuthSrtAuthorizer;
+use av_contrib::edge_auth_ingest::{
+    auth_error_http_status, authorize_ingest_ticket, check_session_alive_for_stream,
+    parse_edge_auth_key_arg, parse_stream_and_ticket, unix_now_sec, Aep1UdpAuthTable,
+    EdgeAuthRistAuthorizer, NTA1_AUTH_MAGIC, NTA1_AUTH_NO, NTA1_AUTH_OK,
+};
 use av_contrib::fmp4_bridge::{
     AccessUnitSink, Fmp4PartPublisher, Fmp4Segmenter, MpegTsContinuityIssue, MpegTsPayloadDrop,
     PublishedFmp4Part, PublishedOpaquePart, TimestampInput, TsFmp4Bridge,
@@ -25,9 +32,11 @@ use av_contrib::identity::{self, Digests, Identity, IdentityFields, PartNumberin
 use av_contrib::node_status::{self, LaneSample, NodeStatus, PublishedPart};
 use av_contrib::part_timing::{AudioPartSize, SourceAnchor, VideoPartSize};
 #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
-use av_contrib::quadra_renditions::{
-    start_quadra_rendition_pipeline, QuadraRenditionConfig, QuadraRenditionSpec,
-    QuadraRenditionTarget,
+use av_contrib::quadra_renditions::NetintQuadraBackend;
+use av_contrib::rendition_pipeline::{
+    start_rendition_pipeline, PassthroughBackend, RenditionPipelineConfig, RenditionSpec,
+    RenditionTarget, TranscodeBackendKind, TranscoderStatusSnapshot, TranscoderTelemetry,
+    VideoTranscoderBackend,
 };
 use av_contrib::soundkit_v2::SoundKitV2EpochNormalizer;
 use av_contrib::source_first::{MeasuredRepair, SourceFirstEncoder, SourcePart};
@@ -39,9 +48,7 @@ use av_contrib::stall_journal::{
 use av_contrib::udp_batch;
 use av_contrib::{codec_name, MediaAccessUnitParams};
 use bytes::{Bytes, BytesMut};
-#[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
-use clap::Args as ClapArgs;
-use clap::{Parser, ValueEnum};
+use clap::{Args as ClapArgs, Parser, ValueEnum};
 use futures_util::StreamExt;
 use http::{
     header::{AUTHORIZATION, CONTENT_LENGTH},
@@ -50,6 +57,11 @@ use http::{
 use media_object::{
     ClockConfidence, ClockTimestamp, MediaObject, ObjectKey, ObjectKind, PayloadHash, Stage,
     StageTimestamp,
+};
+use needletail_edge_auth::{
+    extract_ticket_from_http,
+    sync::{spawn_snapshot_poller, SnapshotSyncConfig},
+    AuthControlSnapshot, AuthError, AuthorizedSession, EdgeAuthGate, PERM_ADMIN, PERM_PUBLISH,
 };
 use raptorq_datagram_fec::{
     source_symbol_count, AudioPayloadKind, DatagramFecEncoder, DatagramFecHeader, MediaCodec,
@@ -84,7 +96,7 @@ use tokio::sync::{mpsc, watch, Mutex};
 use tokio::time::{interval, Instant, MissedTickBehavior};
 use tracing::{debug, info, trace, warn};
 #[cfg(feature = "srt-ingest")]
-use upload_response::SrtIngest as UploadSrtIngest;
+use upload_response::{AllowStreamId as UploadSrtAllowStreamId, SrtIngest as UploadSrtIngest};
 use upload_response::{
     CachedResponse, PureRistIngest as UploadRistIngest, PureRistProfile as UploadRistProfile,
     TailSlot, UploadResponseConfig, UploadResponseService,
@@ -1123,6 +1135,23 @@ struct Args {
     #[arg(long)]
     srt_bind: Option<SocketAddr>,
 
+    /// SRT TSBPD live receive latency in milliseconds.
+    #[arg(
+        long,
+        env = "AV_SRT_LATENCY_MS",
+        default_value_t = 120,
+        value_parser = clap::value_parser!(u32).range(0..=10_000)
+    )]
+    srt_latency_ms: u32,
+
+    /// Optional SRT encryption passphrase (10..=79 bytes per SRT spec).
+    #[arg(long, env = "AV_SRT_PASSPHRASE")]
+    srt_passphrase: Option<String>,
+
+    /// Optional exact SRT `streamid` required to accept a caller.
+    #[arg(long, env = "AV_SRT_EXPECTED_STREAM_ID")]
+    srt_expected_stream_id: Option<String>,
+
     #[arg(long)]
     rtmp_bind: Option<SocketAddr>,
 
@@ -1608,9 +1637,24 @@ struct Args {
     #[arg(long, env = "AV_AUDIO_HOT_WORKERS", default_value_t = 0)]
     audio_hot_workers: usize,
 
-    #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
+    /// Control-plane URL polled every 1 second for `AuthControlSnapshotWire` updates.
+    /// Enabling either `--edge-auth-url` or `--edge-auth-key` enforces fail-closed
+    /// `needletail-edge-auth` across all ingest and ops endpoints.
+    #[arg(long, env = "NEEDLETAIL_EDGE_AUTH_URL")]
+    edge_auth_url: Option<String>,
+
+    /// Optional bearer token sent when polling `--edge-auth-url`.
+    #[arg(long, env = "NEEDLETAIL_EDGE_AUTH_BEARER")]
+    edge_auth_bearer: Option<String>,
+
+    /// Static bootstrap signing key in `<kid>:<32-byte-base64url>` format.
+    /// Enabling either `--edge-auth-key` or `--edge-auth-url` enforces fail-closed
+    /// `needletail-edge-auth` across all ingest and ops endpoints.
+    #[arg(long, env = "NEEDLETAIL_EDGE_AUTH_KEY")]
+    edge_auth_key: Option<String>,
+
     #[command(flatten)]
-    quadra: QuadraCliArgs,
+    transcode: TranscodeCliArgs,
 }
 
 /// Sample rate at which a part size in samples is read when no stream is at
@@ -1731,41 +1775,186 @@ impl Args {
     }
 }
 
-#[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+enum TranscodeSourceIngest {
+    /// Attach to every enabled video ingest (RIST, SRT, RTMP).
+    #[default]
+    Auto,
+    Rist,
+    Srt,
+    Rtmp,
+}
+
 #[derive(Debug, Clone, ClapArgs)]
-struct QuadraCliArgs {
-    /// Hardware rendition as STREAM_ID:WIDTHxHEIGHT:AVERAGE_BANDWIDTH:PEAK_BANDWIDTH.
+struct TranscodeCliArgs {
+    /// Derived video rendition as STREAM_ID:WIDTHxHEIGHT:AVERAGE_BANDWIDTH:PEAK_BANDWIDTH[:CODEC].
     #[arg(
-        long = "quadra-rendition",
+        long = "transcode-rendition",
+        alias = "quadra-rendition",
         env = "AV_QUADRA_RENDITIONS",
         value_delimiter = ','
     )]
-    renditions: Vec<QuadraRenditionSpec>,
+    renditions: Vec<RenditionSpec>,
 
-    #[arg(long, env = "AV_QUADRA_SOURCE_WIDTH", default_value_t = 3_840)]
-    source_width: u16,
+    /// Transcoder backend (`netint-quadra` or `passthrough`). Defaults to
+    /// `netint-quadra` on Linux builds with `quadra-renditions`, else `passthrough`.
+    #[arg(long = "transcode-backend", env = "AV_TRANSCODE_BACKEND")]
+    backend: Option<TranscodeBackendKind>,
 
-    #[arg(long, env = "AV_QUADRA_SOURCE_HEIGHT", default_value_t = 2_160)]
-    source_height: u16,
+    /// Which video ingest transport feeds the rendition pipeline (`auto`, `rist`, `srt`, `rtmp`).
+    #[arg(
+        long = "transcode-source-ingest",
+        env = "AV_TRANSCODE_SOURCE_INGEST",
+        value_enum,
+        default_value = "auto"
+    )]
+    source_ingest: TranscodeSourceIngest,
 
     #[arg(
-        long,
+        long = "transcode-source-width",
+        alias = "quadra-source-width",
+        env = "AV_QUADRA_SOURCE_WIDTH",
+        default_value_t = 3_840
+    )]
+    source_width: u16,
+
+    #[arg(
+        long = "transcode-source-height",
+        alias = "quadra-source-height",
+        env = "AV_QUADRA_SOURCE_HEIGHT",
+        default_value_t = 2_160
+    )]
+    source_height: u16,
+
+    /// Disable live H.264 SPS dimension probing and fail if configured
+    /// renditions exceed `--transcode-source-width`/`--transcode-source-height`.
+    #[arg(long = "transcode-no-auto-probe", env = "AV_TRANSCODE_NO_AUTO_PROBE")]
+    no_auto_probe_source: bool,
+
+    #[arg(
+        long = "transcode-frame-rate-millihertz",
+        alias = "quadra-frame-rate-millihertz",
         env = "AV_QUADRA_FRAME_RATE_MILLIHERTZ",
         default_value_t = 25_000
     )]
     frame_rate_millihertz: u32,
 
-    #[arg(long, env = "AV_QUADRA_HARDWARE_ID")]
+    #[arg(
+        long = "transcode-bit-depth",
+        env = "AV_TRANSCODE_BIT_DEPTH",
+        default_value_t = 8
+    )]
+    bit_depth: u8,
+
+    #[arg(
+        long = "transcode-hardware-id",
+        alias = "quadra-hardware-id",
+        env = "AV_QUADRA_HARDWARE_ID"
+    )]
     hardware_id: Option<i32>,
 
-    #[arg(long, env = "AV_QUADRA_QUEUE_CAPACITY", default_value_t = 256)]
+    /// Enable NETINT Quadra multi-core joint mode (recommended for 4K60 streams).
+    #[arg(
+        long = "transcode-multicore-joint-mode",
+        alias = "quadra-multicore-joint-mode",
+        env = "AV_QUADRA_MULTICORE_JOINT_MODE"
+    )]
+    multicore_joint_mode: bool,
+
+    #[arg(
+        long = "transcode-queue-capacity",
+        alias = "quadra-queue-capacity",
+        env = "AV_QUADRA_QUEUE_CAPACITY",
+        default_value_t = 256
+    )]
     queue_capacity: usize,
 
-    /// Publish only the hardware-derived renditions. Use this on a separate
-    /// VPU contributor so the primary contributor remains the sole publisher
-    /// of the canonical source stream.
-    #[arg(long, env = "AV_QUADRA_DERIVED_ONLY")]
+    /// Publish only the derived renditions. Use this on a separate VPU
+    /// contributor so the primary contributor remains the sole publisher of
+    /// the canonical source stream.
+    #[arg(
+        long = "transcode-derived-only",
+        alias = "quadra-derived-only",
+        env = "AV_QUADRA_DERIVED_ONLY"
+    )]
     derived_only: bool,
+}
+
+impl Default for TranscodeCliArgs {
+    fn default() -> Self {
+        Self {
+            renditions: Vec::new(),
+            backend: None,
+            source_ingest: TranscodeSourceIngest::Auto,
+            source_width: 3_840,
+            source_height: 2_160,
+            no_auto_probe_source: false,
+            frame_rate_millihertz: 25_000,
+            bit_depth: 8,
+            hardware_id: None,
+            multicore_joint_mode: false,
+            queue_capacity: 256,
+            derived_only: false,
+        }
+    }
+}
+
+impl TranscodeCliArgs {
+    fn effective_renditions(&self) -> Result<Vec<RenditionSpec>> {
+        if !self.renditions.is_empty() {
+            return Ok(self.renditions.clone());
+        }
+        let Ok(raw) = std::env::var("AV_TRANSCODE_RENDITIONS") else {
+            return Ok(Vec::new());
+        };
+        let mut parsed = Vec::new();
+        for piece in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            parsed.push(
+                piece
+                    .parse::<RenditionSpec>()
+                    .map_err(|err| anyhow::anyhow!("invalid AV_TRANSCODE_RENDITIONS entry `{piece}`: {err}"))?,
+            );
+        }
+        Ok(parsed)
+    }
+
+    fn resolved_backend(&self) -> TranscodeBackendKind {
+        if let Some(backend) = self.backend {
+            return backend;
+        }
+        #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
+        {
+            TranscodeBackendKind::NetintQuadra
+        }
+        #[cfg(not(all(feature = "quadra-renditions", target_os = "linux")))]
+        {
+            TranscodeBackendKind::Passthrough
+        }
+    }
+
+    fn attaches_to_rist(&self, args: &Args) -> bool {
+        args.rist_bind.is_some()
+            && matches!(
+                self.source_ingest,
+                TranscodeSourceIngest::Auto | TranscodeSourceIngest::Rist
+            )
+    }
+
+    fn attaches_to_srt(&self, args: &Args) -> bool {
+        args.srt_bind.is_some()
+            && matches!(
+                self.source_ingest,
+                TranscodeSourceIngest::Auto | TranscodeSourceIngest::Srt
+            )
+    }
+
+    fn attaches_to_rtmp(&self, args: &Args) -> bool {
+        args.rtmp_bind.is_some()
+            && matches!(
+                self.source_ingest,
+                TranscodeSourceIngest::Auto | TranscodeSourceIngest::Rtmp
+            )
+    }
 }
 
 /// `--relay-audio-copies`.
@@ -5736,6 +5925,7 @@ async fn run_daw_media_udp_ingest(
     forwarder: Arc<MeshForwarder>,
     audio_epoch_hls_tx: Option<mpsc::Sender<AudioEpochHlsDatagram>>,
     audio_epoch_mesh_tx: Option<mpsc::Sender<QueuedAudioEpochIngressDatagram>>,
+    edge_auth: Option<(EdgeAuthGate, Arc<Aep1UdpAuthTable>, u64)>,
     mut shutdown_rx: watch::Receiver<()>,
 ) -> Result<()> {
     let bind = socket.local_addr()?;
@@ -5762,6 +5952,9 @@ async fn run_daw_media_udp_ingest(
             }
             _ = idle_sweep.tick() => {
                 retire_idle_daw_media_decoders(&mut decoders, Instant::now());
+                if let Some((ref gate, ref auth_table, _)) = edge_auth {
+                    auth_table.prune_expired(gate, unix_now_sec());
+                }
             }
             received = socket.async_io(tokio::io::Interest::READABLE, || {
                 source_timing::recv_stamped(&socket, &mut buf)
@@ -5773,6 +5966,38 @@ async fn run_daw_media_udp_ingest(
                 }
                 let datagram = &buf[..len];
 
+                // 60-byte fast-MAC authentication registration datagram:
+                // `b"NTA1" || raw_56_byte_ticket`.
+                if datagram.starts_with(NTA1_AUTH_MAGIC) {
+                    if let Some((ref gate, ref auth_table, _)) = edge_auth {
+                        match auth_table.register_datagram(peer, datagram, gate, unix_now_sec()) {
+                            Ok(session) => {
+                                debug!(
+                                    peer = %peer,
+                                    tenant_id = session.tenant_id,
+                                    stream_id = session.stream_id,
+                                    session_id = session.session_id,
+                                    "DAW/AEP1 UDP publisher authenticated via NTA1"
+                                );
+                                if let Err(err) = socket.send_to(NTA1_AUTH_OK, peer).await {
+                                    debug!(peer = %peer, error = %err, "failed to send NTA1OK reply");
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    peer = %peer,
+                                    error = %err,
+                                    "DAW/AEP1 UDP publisher NTA1 authentication rejected"
+                                );
+                                if let Err(send_err) = socket.send_to(NTA1_AUTH_NO, peer).await {
+                                    debug!(peer = %peer, error = %send_err, "failed to send NTA1NO reply");
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 // A Nexus pointed directly at its contributor can retain the
                 // legacy relay registration loop while publishing AEP1. The
                 // contributor is an ingest endpoint, not a viewer relay: drop
@@ -5783,6 +6008,22 @@ async fn run_daw_media_udp_ingest(
                 }
 
                 if is_audio_transport_datagram(datagram) {
+                    if let Some((ref gate, ref auth_table, daw_base_stream_id)) = edge_auth {
+                        if let Err(err) = auth_table.check_peer(
+                            &peer,
+                            daw_base_stream_id,
+                            gate,
+                            unix_now_sec(),
+                        ) {
+                            trace!(
+                                peer = %peer,
+                                stream_id = daw_base_stream_id,
+                                error = %err,
+                                "dropped unauthorized or revoked AEP1 datagram"
+                            );
+                            continue;
+                        }
+                    }
                     match (audio_epoch_hls_tx.as_ref(), audio_epoch_mesh_tx.as_ref()) {
                         (Some(hls_tx), Some(mesh_tx)) => {
                             let bytes = Bytes::copy_from_slice(datagram);
@@ -5814,6 +6055,17 @@ async fn run_daw_media_udp_ingest(
                     continue;
                 }
 
+                if let Some((ref gate, ref auth_table, _)) = edge_auth {
+                    if let Err(err) = auth_table.check_peer_alive(&peer, gate, unix_now_sec()) {
+                        trace!(
+                            peer = %peer,
+                            error = %err,
+                            "dropped unauthorized or revoked DAW media-FEC datagram"
+                        );
+                        continue;
+                    }
+                }
+
                 let now = Instant::now();
                 if !decoders.contains_key(&peer) && decoders.len() >= MAX_DAW_MEDIA_DECODERS {
                     retire_idle_daw_media_decoders(&mut decoders, now);
@@ -5838,6 +6090,19 @@ async fn run_daw_media_udp_ingest(
                 match decoded {
                     Ok(Some(frame)) => {
                         let stream_id = frame.metadata.stream_id;
+                        if let Some((ref gate, ref auth_table, _)) = edge_auth {
+                            if let Err(err) =
+                                auth_table.check_peer(&peer, stream_id, gate, unix_now_sec())
+                            {
+                                warn!(
+                                    peer = %peer,
+                                    stream_id,
+                                    error = %err,
+                                    "dropped decoded DAW media-FEC frame for unauthorized or revoked stream"
+                                );
+                                continue;
+                            }
+                        }
                         let sequence = frame.metadata.sequence;
                         let payload_bytes = frame.payload.len();
                         if let Err(error) = forwarder
@@ -7267,6 +7532,7 @@ async fn publish_publication(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_rist_ingest(
     config: RistIngestConfig,
     playlists: Arc<playlists::Playlists>,
@@ -7274,21 +7540,39 @@ async fn start_rist_ingest(
     access_unit_sink: Option<Arc<dyn AccessUnitSink>>,
     publish_source: bool,
     telemetry: Arc<IngestTelemetry>,
+    edge_auth: Option<(EdgeAuthGate, Arc<Aep1UdpAuthTable>)>,
     shutdown_rx: watch::Receiver<()>,
 ) -> Result<watch::Sender<()>> {
     let service = Arc::new(new_upload_response_service()?);
-    let mut ingest = UploadRistIngest::new(service.clone())
-        .with_profile(config.profile.into())
-        .with_reorder_capacity_packets(config.reorder_capacity);
-    if let Some(recovery) = config.recovery_config() {
-        ingest = ingest.with_recovery_config(recovery, RistCongestionControl::default());
-    }
-    if let Some(deadline_ms) = config.reorder_deadline_ms {
-        ingest = ingest.with_reorder_deadline(Duration::from_millis(deadline_ms));
-    }
-    let rist_shutdown = ingest.start(config.bind).await.map_err(|error| {
-        anyhow::anyhow!("failed to bind pure Rust RIST contributor frontend: {error}")
-    })?;
+    let edge_auth_enabled = edge_auth.is_some();
+    let rist_shutdown = if let Some((gate, peers)) = edge_auth {
+        let auth = EdgeAuthRistAuthorizer::new(gate, config.output_stream_id, peers);
+        let mut ingest = UploadRistIngest::with_auth(service.clone(), auth)
+            .with_profile(config.profile.into())
+            .with_reorder_capacity_packets(config.reorder_capacity);
+        if let Some(recovery) = config.recovery_config() {
+            ingest = ingest.with_recovery_config(recovery, RistCongestionControl::default());
+        }
+        if let Some(deadline_ms) = config.reorder_deadline_ms {
+            ingest = ingest.with_reorder_deadline(Duration::from_millis(deadline_ms));
+        }
+        ingest.start(config.bind).await.map_err(|error| {
+            anyhow::anyhow!("failed to bind pure Rust RIST contributor frontend: {error}")
+        })?
+    } else {
+        let mut ingest = UploadRistIngest::new(service.clone())
+            .with_profile(config.profile.into())
+            .with_reorder_capacity_packets(config.reorder_capacity);
+        if let Some(recovery) = config.recovery_config() {
+            ingest = ingest.with_recovery_config(recovery, RistCongestionControl::default());
+        }
+        if let Some(deadline_ms) = config.reorder_deadline_ms {
+            ingest = ingest.with_reorder_deadline(Duration::from_millis(deadline_ms));
+        }
+        ingest.start(config.bind).await.map_err(|error| {
+            anyhow::anyhow!("failed to bind pure Rust RIST contributor frontend: {error}")
+        })?
+    };
     tokio::spawn(run_upload_response_ts_bridge(
         service,
         playlists,
@@ -7301,6 +7585,7 @@ async fn start_rist_ingest(
         config.min_part_ms,
         access_unit_sink,
         publish_source,
+        None,
         shutdown_rx,
     ));
     info!(
@@ -7312,6 +7597,7 @@ async fn start_rist_ingest(
         backend = "pure-rust",
         output_stream_id = config.output_stream_id,
         output_stream_idx = config.output_stream_idx,
+        edge_auth = edge_auth_enabled,
         "RIST contributor frontend listening via upload-response"
     );
     Ok(rist_shutdown)
@@ -7325,6 +7611,9 @@ struct UploadTsBridgeState {
     body_slots: u64,
     ended: bool,
     bridge: Option<TsFmp4Bridge>,
+    edge_auth_session: Option<AuthorizedSession>,
+    edge_auth_stream_id: Option<u64>,
+    revoked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7389,45 +7678,80 @@ async fn advance_upload_request_reader(
 }
 
 #[cfg(feature = "srt-ingest")]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SrtIngestConfig {
     bind: SocketAddr,
     output_stream_id: u64,
     min_part_ms: u32,
+    latency_ms: u32,
+    passphrase: Option<String>,
+    expected_stream_id: Option<String>,
 }
 
 #[cfg(feature = "srt-ingest")]
+#[allow(clippy::too_many_arguments)]
 async fn start_srt_ingest(
     config: SrtIngestConfig,
     playlists: Arc<playlists::Playlists>,
     publisher: Arc<dyn Fmp4PartPublisher>,
+    access_unit_sink: Option<Arc<dyn AccessUnitSink>>,
+    publish_source: bool,
     telemetry: Arc<IngestTelemetry>,
+    edge_auth: Option<EdgeAuthGate>,
     shutdown_rx: watch::Receiver<()>,
 ) -> Result<watch::Sender<()>> {
     let service = Arc::new(new_upload_response_service()?);
-    let srt_shutdown = UploadSrtIngest::new(service.clone())
-        .start(config.bind)
-        .await
-        .map_err(|error| anyhow::anyhow!("failed to bind SRT contributor frontend: {error}"))?;
+    let encrypted = config.passphrase.is_some();
+    let stream_id_restricted = config.expected_stream_id.is_some();
+    let edge_auth_enabled = edge_auth.is_some();
+    let latency_ms = i32::try_from(config.latency_ms).unwrap_or(i32::MAX);
+    let srt_shutdown = if let Some(gate) = edge_auth.clone() {
+        let auth = EdgeAuthSrtAuthorizer::new(gate, config.output_stream_id)
+            .with_passphrase(config.passphrase);
+        UploadSrtIngest::with_auth(service.clone(), auth)
+            .with_live_latency_ms(latency_ms)
+            .start(config.bind)
+            .await
+            .map_err(|error| anyhow::anyhow!("failed to bind SRT contributor frontend: {error}"))?
+    } else {
+        let auth = UploadSrtAllowStreamId::new(config.expected_stream_id, config.passphrase);
+        UploadSrtIngest::with_auth(service.clone(), auth)
+            .with_live_latency_ms(latency_ms)
+            .start(config.bind)
+            .await
+            .map_err(|error| anyhow::anyhow!("failed to bind SRT contributor frontend: {error}"))?
+    };
     let output_stream_idx = resolve_output_stream_idx(&playlists, config.output_stream_id).await;
+    // When a rendition pipeline is attached, keep reconnects anchored to the
+    // configured source stream so derived renditions are never bypassed.
+    let output_policy = if access_unit_sink.is_some() {
+        UploadTsOutputPolicy::FixedConfigured
+    } else {
+        UploadTsOutputPolicy::ConcurrentFallback
+    };
     tokio::spawn(run_upload_response_ts_bridge(
         service,
         playlists,
         publisher,
         telemetry,
         "srt",
-        UploadTsOutputPolicy::ConcurrentFallback,
+        output_policy,
         config.output_stream_id,
         output_stream_idx,
         config.min_part_ms,
-        None,
-        true,
+        access_unit_sink,
+        publish_source,
+        edge_auth,
         shutdown_rx,
     ));
     info!(
         bind = %config.bind,
         output_stream_id = config.output_stream_id,
         output_stream_idx,
+        latency_ms = config.latency_ms,
+        encrypted,
+        stream_id_restricted,
+        edge_auth = edge_auth_enabled,
         "SRT contributor frontend listening"
     );
     Ok(srt_shutdown)
@@ -7446,6 +7770,7 @@ async fn run_upload_response_ts_bridge(
     min_part_ms: u32,
     access_unit_sink: Option<Arc<dyn AccessUnitSink>>,
     publish_source: bool,
+    edge_auth: Option<EdgeAuthGate>,
     mut shutdown_rx: watch::Receiver<()>,
 ) {
     let mut tick = interval(Duration::from_millis(HLS_BRIDGE_POLL_MS));
@@ -7520,6 +7845,9 @@ async fn run_upload_response_ts_bridge(
                                 body_slots: 0,
                                 ended: false,
                                 bridge: None,
+                                edge_auth_session: None,
+                                edge_auth_stream_id: None,
+                                revoked: false,
                             });
                         telemetry.ensure_ingest_session(protocol, stream_id, None, None, None, None);
                         trace!(stream_id, "tracking upload-response stream");
@@ -7563,7 +7891,8 @@ async fn run_upload_response_ts_bridge(
                         let mut slot_ended = false;
                         match service.tail_request(stream_id, slot).await {
                             Some(TailSlot::Headers(headers)) => {
-                                let path = Some(String::from_utf8_lossy(&headers.path).into_owned());
+                                let mut path =
+                                    Some(String::from_utf8_lossy(&headers.path).into_owned());
                                 let peer = headers.headers.iter().find_map(|header| {
                                     let name = String::from_utf8_lossy(&header.name);
                                     if name.eq_ignore_ascii_case("x-peer-addr")
@@ -7574,62 +7903,171 @@ async fn run_upload_response_ts_bridge(
                                         None
                                     }
                                 });
+                                if let Some(gate) = edge_auth.as_ref() {
+                                    if protocol == "srt" {
+                                        let srt_stream_id = headers.headers.iter().find_map(|h| {
+                                            if h.name.eq_ignore_ascii_case(b"x-srt-stream-id") {
+                                                Some(String::from_utf8_lossy(&h.value).into_owned())
+                                            } else {
+                                                None
+                                            }
+                                        });
+                                        match srt_stream_id.as_deref().map(|raw| {
+                                            let parsed_id = parse_stream_and_ticket(raw)
+                                                .0
+                                                .filter(|id| *id > 0);
+                                            authorize_ingest_ticket(
+                                                gate,
+                                                raw,
+                                                output_stream_id,
+                                                unix_now_sec(),
+                                            )
+                                            .map(|session| (session, parsed_id))
+                                        }) {
+                                            Some(Ok((session, parsed_id))) => {
+                                                let resolved_id =
+                                                    parsed_id.unwrap_or(output_stream_id);
+                                                state.edge_auth_session = Some(session);
+                                                state.edge_auth_stream_id = Some(resolved_id);
+                                                // Redact ticket material from telemetry/logs.
+                                                path = Some(format!("/srt/stream:{resolved_id}"));
+                                            }
+                                            Some(Err(err)) => {
+                                                warn!(
+                                                    stream_id,
+                                                    error = %err,
+                                                    "SRT stream headers rejected by edge auth"
+                                                );
+                                                state.revoked = true;
+                                                path = Some("/srt/rejected".to_owned());
+                                            }
+                                            None => {
+                                                warn!(
+                                                    stream_id,
+                                                    "SRT stream missing x-srt-stream-id header under edge auth"
+                                                );
+                                                state.revoked = true;
+                                                path = Some("/srt/rejected".to_owned());
+                                            }
+                                        }
+                                    }
+                                }
                                 telemetry.ensure_ingest_session(
                                     protocol,
                                     stream_id,
                                     state.output_stream_id,
                                     state.output_stream_idx,
                                     peer,
-                                    path,
+                                    path.clone(),
                                 );
                                 trace!(
                                     stream_id,
-                                    path = %String::from_utf8_lossy(&headers.path),
+                                    path = %path.as_deref().unwrap_or(""),
                                     "upload-response stream headers"
                                 );
                             }
                             Some(TailSlot::Body(data)) => {
-                                if state.bridge.is_none() {
-                                    let public_stream_id =
-                                        select_upload_ts_output_stream_id(
-                                            output_policy,
-                                            output_stream_id,
+                                let mut process_body = !state.revoked;
+                                if process_body {
+                                    if let Some(gate) = edge_auth.as_ref() {
+                                        if protocol == "srt" {
+                                            let effective_stream_id = state
+                                                .edge_auth_stream_id
+                                                .or(state.output_stream_id)
+                                                .unwrap_or(output_stream_id);
+                                            let alive = match state.edge_auth_session.as_ref() {
+                                                Some(session) => check_session_alive_for_stream(
+                                                    gate,
+                                                    session,
+                                                    effective_stream_id,
+                                                    unix_now_sec(),
+                                                ),
+                                                None => Err(AuthError::MissingToken),
+                                            };
+                                            if let Err(err) = alive {
+                                                warn!(
+                                                    stream_id,
+                                                    output_stream_id = effective_stream_id,
+                                                    error = %err,
+                                                    "SRT ingest stream revoked mid-stream by edge auth"
+                                                );
+                                                if let Some(bridge) = state.bridge.as_mut() {
+                                                    bridge.finish().await;
+                                                    finished_output_stream_id =
+                                                        state.output_stream_id;
+                                                }
+                                                state.bridge = None;
+                                                state.revoked = true;
+                                                state.ended = true;
+                                                telemetry.end_ingest_session(
+                                                    protocol,
+                                                    stream_id,
+                                                    "revoked",
+                                                );
+                                                slot_ended = true;
+                                                process_body = false;
+                                            }
+                                        }
+                                    }
+                                }
+                                if process_body {
+                                    if state.bridge.is_none() {
+                                        let public_stream_id =
+                                            state.edge_auth_stream_id.unwrap_or_else(|| {
+                                                select_upload_ts_output_stream_id(
+                                                    output_policy,
+                                                    output_stream_id,
+                                                    stream_id,
+                                                    has_active_bridge,
+                                                )
+                                            });
+                                        let public_stream_idx =
+                                            if public_stream_id == output_stream_id {
+                                                output_stream_idx
+                                            } else {
+                                                resolve_output_stream_idx(
+                                                    &playlists,
+                                                    public_stream_id,
+                                                )
+                                                .await
+                                            };
+                                        state.output_stream_id = Some(public_stream_id);
+                                        state.output_stream_idx = Some(public_stream_idx);
+                                        telemetry.ensure_ingest_session(
+                                            protocol,
                                             stream_id,
-                                            has_active_bridge,
+                                            Some(public_stream_id),
+                                            Some(public_stream_idx),
+                                            None,
+                                            None,
                                         );
-                                    let public_stream_idx = if public_stream_id == output_stream_id {
-                                        output_stream_idx
-                                    } else {
-                                        resolve_output_stream_idx(&playlists, public_stream_id).await
-                                    };
-                                    state.output_stream_id = Some(public_stream_id);
-                                    state.output_stream_idx = Some(public_stream_idx);
-                                    telemetry.ensure_ingest_session(
-                                        protocol,
-                                        stream_id,
-                                        Some(public_stream_id),
-                                        Some(public_stream_idx),
-                                        None,
-                                        None,
-                                    );
-                                    let mut bridge = if public_stream_id == output_stream_id {
-                                        if let Some(sink) = &access_unit_sink {
-                                            if publish_source {
-                                                TsFmp4Bridge::new_publish_only_with_access_unit_sink(
+                                        let mut bridge = if public_stream_id == output_stream_id {
+                                            if let Some(sink) = &access_unit_sink {
+                                                if publish_source {
+                                                    TsFmp4Bridge::new_publish_only_with_access_unit_sink(
+                                                        public_stream_id,
+                                                        public_stream_idx,
+                                                        playlists.clone(),
+                                                        min_part_ms,
+                                                        publisher.clone(),
+                                                        sink.clone(),
+                                                    )
+                                                } else {
+                                                    TsFmp4Bridge::new_access_unit_sink_only(
+                                                        public_stream_id,
+                                                        public_stream_idx,
+                                                        playlists.clone(),
+                                                        min_part_ms,
+                                                        sink.clone(),
+                                                    )
+                                                }
+                                            } else {
+                                                TsFmp4Bridge::new_publish_only(
                                                     public_stream_id,
                                                     public_stream_idx,
                                                     playlists.clone(),
                                                     min_part_ms,
                                                     publisher.clone(),
-                                                    sink.clone(),
-                                                )
-                                            } else {
-                                                TsFmp4Bridge::new_access_unit_sink_only(
-                                                    public_stream_id,
-                                                    public_stream_idx,
-                                                    playlists.clone(),
-                                                    min_part_ms,
-                                                    sink.clone(),
                                                 )
                                             }
                                         } else {
@@ -7640,55 +8078,55 @@ async fn run_upload_response_ts_bridge(
                                                 min_part_ms,
                                                 publisher.clone(),
                                             )
-                                        }
-                                    } else {
-                                        TsFmp4Bridge::new_publish_only(
-                                            public_stream_id,
-                                            public_stream_idx,
-                                            playlists.clone(),
-                                            min_part_ms,
-                                            publisher.clone(),
-                                        )
-                                    };
-                                    // Each feed is an ingest session of its
-                                    // own: a new key epoch, and Media Sequence
-                                    // Numbers above the earlier session's.
-                                    if bridge.publishes_source() {
-                                        if let Some(epoch) =
-                                            publisher.begin_ingest_session(public_stream_id)
-                                        {
-                                            bridge.set_source_epoch(epoch);
-                                        }
+                                        };
+                                        // Each feed is an ingest session of its
+                                        // own: a new key epoch, and Media Sequence
+                                        // Numbers above the earlier session's.
+                                        let session_epoch = if bridge.publishes_source() {
+                                            let epoch =
+                                                publisher.begin_ingest_session(public_stream_id);
+                                            if let Some(epoch) = epoch {
+                                                bridge.set_source_epoch(epoch);
+                                            }
+                                            epoch
+                                        } else {
+                                            None
+                                        };
+                                        bridge.begin_sink_session(session_epoch).await;
+                                        state.bridge = Some(bridge);
+                                        debug!(
+                                            stream_id,
+                                            output_stream_id = public_stream_id,
+                                            output_stream_idx = public_stream_idx,
+                                            "created upload-response MPEG-TS fMP4 bridge after first body slot"
+                                        );
                                     }
-                                    state.bridge = Some(bridge);
+                                    state.body_slots = state.body_slots.saturating_add(1);
+                                    telemetry.record_ingest_session_body(
+                                        protocol,
+                                        stream_id,
+                                        data.len(),
+                                    );
+                                    telemetry.record_mpeg_ts_slot(protocol, stream_id, data.len());
                                     debug!(
                                         stream_id,
-                                        output_stream_id = public_stream_id,
-                                        output_stream_idx = public_stream_idx,
-                                        "created upload-response MPEG-TS fMP4 bridge after first body slot"
+                                        slot,
+                                        bytes = data.len(),
+                                        "upload-response fMP4 bridge consuming MPEG-TS body slot"
                                     );
-                                }
-                                state.body_slots = state.body_slots.saturating_add(1);
-                                telemetry.record_ingest_session_body(protocol, stream_id, data.len());
-                                telemetry.record_mpeg_ts_slot(protocol, stream_id, data.len());
-                                debug!(
-                                    stream_id,
-                                    slot,
-                                    bytes = data.len(),
-                                    "upload-response fMP4 bridge consuming MPEG-TS body slot"
-                                );
-                                if let Some(bridge) = state.bridge.as_mut() {
-                                    let push_started = Instant::now();
-                                    bridge.push_ts(data).await;
-                                    let push_elapsed = push_started.elapsed();
-                                    if push_elapsed >= Duration::from_millis(100) {
-                                        warn!(
-                                            protocol,
-                                            stream_id,
-                                            slot,
-                                            elapsed_ms = push_elapsed.as_secs_f64() * 1_000.0,
-                                            "slow MPEG-TS to fMP4 bridge push"
-                                        );
+                                    if let Some(bridge) = state.bridge.as_mut() {
+                                        let push_started = Instant::now();
+                                        bridge.push_ts(data).await;
+                                        let push_elapsed = push_started.elapsed();
+                                        if push_elapsed >= Duration::from_millis(100) {
+                                            warn!(
+                                                protocol,
+                                                stream_id,
+                                                slot,
+                                                elapsed_ms = push_elapsed.as_secs_f64() * 1_000.0,
+                                                "slow MPEG-TS to fMP4 bridge push"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -7772,8 +8210,12 @@ async fn run_upload_response_ts_bridge(
 struct RtmpSegmenterState {
     output_stream_id: u64,
     segmenter: Fmp4Segmenter,
+    publish_source: bool,
+    sink: Option<Arc<dyn AccessUnitSink>>,
+    auth_session: Option<AuthorizedSession>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_rtmp_hls_bridge(
     mut rx: tokio::sync::mpsc::Receiver<RtmpIngestEvent>,
     playlists: Arc<playlists::Playlists>,
@@ -7781,8 +8223,12 @@ async fn run_rtmp_hls_bridge(
     telemetry: Arc<IngestTelemetry>,
     fallback_output_stream_id: u64,
     min_part_ms: u32,
+    access_unit_sink: Option<Arc<dyn AccessUnitSink>>,
+    publish_source: bool,
+    edge_auth: Option<EdgeAuthGate>,
 ) {
     let mut segmenters: HashMap<u64, RtmpSegmenterState> = HashMap::new();
+    let mut rejected_streams: HashSet<u64> = HashSet::new();
 
     while let Some(event) = rx.recv().await {
         match event {
@@ -7790,17 +8236,55 @@ async fn run_rtmp_hls_bridge(
                 stream,
                 access_unit,
             } => {
+                if rejected_streams.contains(&stream.id) {
+                    continue;
+                }
                 let stream_type = access_unit.stream_type;
                 let key = access_unit.key;
                 let pts = access_unit.pts;
                 let dts = access_unit.dts;
                 let bytes = access_unit.data.len();
                 if !segmenters.contains_key(&stream.id) {
-                    let output_stream_id = rtmp_output_stream_id(
-                        &stream,
-                        fallback_output_stream_id,
-                        segmenters.is_empty(),
-                    );
+                    let (output_stream_id, auth_session, display_key) =
+                        if let Some(gate) = edge_auth.as_ref() {
+                            match authorize_ingest_ticket(
+                                gate,
+                                &stream.key,
+                                fallback_output_stream_id,
+                                unix_now_sec(),
+                            ) {
+                                Ok(session) => {
+                                    let resolved_id = parse_stream_and_ticket(&stream.key)
+                                        .0
+                                        .filter(|id| *id > 0)
+                                        .unwrap_or(fallback_output_stream_id);
+                                    (
+                                        resolved_id,
+                                        Some(session),
+                                        format!("stream:{resolved_id}"),
+                                    )
+                                }
+                                Err(err) => {
+                                    warn!(
+                                        rtmp_stream_id = stream.id,
+                                        error = %err,
+                                        "RTMP publisher rejected by edge auth"
+                                    );
+                                    if rejected_streams.len() >= 4096 {
+                                        rejected_streams.clear();
+                                    }
+                                    rejected_streams.insert(stream.id);
+                                    continue;
+                                }
+                            }
+                        } else {
+                            let resolved_id = rtmp_output_stream_id(
+                                &stream,
+                                fallback_output_stream_id,
+                                segmenters.is_empty(),
+                            );
+                            (resolved_id, None, stream.key.clone())
+                        };
                     let output_stream_idx =
                         resolve_output_stream_idx(&playlists, output_stream_id).await;
                     telemetry.ensure_ingest_session(
@@ -7809,15 +8293,22 @@ async fn run_rtmp_hls_bridge(
                         Some(output_stream_id),
                         Some(output_stream_idx),
                         None,
-                        Some(stream.key.clone()),
+                        Some(display_key.clone()),
                     );
                     tracing::info!(
-                        key = %stream.key,
+                        key = %display_key,
                         rtmp_stream_id = stream.id,
                         output_stream_id,
                         output_stream_idx,
                         "RTMP ingest bridged to fMP4 LL-HLS"
                     );
+                    let attach_sink = output_stream_id == fallback_output_stream_id;
+                    let stream_sink = if attach_sink {
+                        access_unit_sink.clone()
+                    } else {
+                        None
+                    };
+                    let stream_publish_source = if attach_sink { publish_source } else { true };
                     let mut segmenter = Fmp4Segmenter::new_publish_only(
                         output_stream_id,
                         output_stream_idx,
@@ -7829,23 +8320,84 @@ async fn run_rtmp_hls_bridge(
                     // Each RTMP stream is an ingest session of its own: a
                     // new key epoch, and Media Sequence Numbers above the
                     // earlier session's.
-                    if let Some(epoch) = publisher.begin_ingest_session(output_stream_id) {
-                        segmenter.set_source_epoch(epoch);
+                    let session_epoch = if stream_publish_source {
+                        let epoch = publisher.begin_ingest_session(output_stream_id);
+                        if let Some(epoch) = epoch {
+                            segmenter.set_source_epoch(epoch);
+                        }
+                        epoch
+                    } else {
+                        None
+                    };
+                    if let Some(sink) = &stream_sink {
+                        if let Err(error) = sink
+                            .begin_session(TimestampInput::Millis, session_epoch)
+                            .await
+                        {
+                            tracing::error!(error, "RTMP rendition sink failed to start session");
+                        }
                     }
                     segmenters.insert(
                         stream.id,
                         RtmpSegmenterState {
                             output_stream_id,
                             segmenter,
+                            publish_source: stream_publish_source,
+                            sink: stream_sink,
+                            auth_session,
                         },
                     );
+                } else if let Some(gate) = edge_auth.as_ref() {
+                    let revoked_err = segmenters.get(&stream.id).and_then(|state| {
+                        let session = state.auth_session.as_ref()?;
+                        check_session_alive_for_stream(
+                            gate,
+                            session,
+                            state.output_stream_id,
+                            unix_now_sec(),
+                        )
+                        .err()
+                    });
+                    if let Some(err) = revoked_err {
+                        if let Some(mut state) = segmenters.remove(&stream.id) {
+                            warn!(
+                                rtmp_stream_id = stream.id,
+                                output_stream_id = state.output_stream_id,
+                                error = %err,
+                                "RTMP ingest stream revoked mid-stream by edge auth"
+                            );
+                            if state.publish_source {
+                                state.segmenter.finish().await;
+                            }
+                            if let Some(sink) = &state.sink {
+                                if let Err(error) = sink.finish().await {
+                                    tracing::error!(
+                                        error,
+                                        "RTMP rendition sink failed to finish on revocation"
+                                    );
+                                }
+                            }
+                            if state.publish_source
+                                && !segmenters
+                                    .values()
+                                    .any(|other| other.output_stream_id == state.output_stream_id)
+                            {
+                                playlists.fin(state.output_stream_id);
+                            }
+                        }
+                        telemetry.end_ingest_session("rtmp", stream.id, "revoked");
+                        if rejected_streams.len() >= 4096 {
+                            rejected_streams.clear();
+                        }
+                        rejected_streams.insert(stream.id);
+                        continue;
+                    }
                 }
                 telemetry.record_ingest_session_access_unit("rtmp", stream.id, bytes);
                 telemetry.record_rtmp_access_unit(stream.id, bytes);
 
                 if let Some(state) = segmenters.get_mut(&stream.id) {
                     tracing::debug!(
-                        key = %stream.key,
                         rtmp_stream_id = stream.id,
                         output_stream_id = state.output_stream_id,
                         stream_type = ?stream_type,
@@ -7855,28 +8407,45 @@ async fn run_rtmp_hls_bridge(
                         bytes,
                         "RTMP access unit forwarded to fMP4 segmenter"
                     );
-                    state.segmenter.push_access_unit(access_unit).await;
+                    if let Some(sink) = &state.sink {
+                        if let Err(error) = sink.push_access_unit(access_unit.clone()).await {
+                            tracing::error!(error, "RTMP rendition sink rejected access unit");
+                        }
+                    }
+                    if state.publish_source {
+                        state.segmenter.push_access_unit(access_unit).await;
+                    }
                 }
             }
             RtmpIngestEvent::End { stream } => {
+                let was_rejected = rejected_streams.remove(&stream.id);
                 if let Some(mut state) = segmenters.remove(&stream.id) {
-                    state.segmenter.finish().await;
+                    if state.publish_source {
+                        state.segmenter.finish().await;
+                    }
+                    if let Some(sink) = &state.sink {
+                        if let Err(error) = sink.finish().await {
+                            tracing::error!(error, "RTMP rendition sink failed to finish");
+                        }
+                    }
                     // A connection that ends after its successor on the same
                     // key began leaves the successor's stream open.
-                    if !segmenters
-                        .values()
-                        .any(|other| other.output_stream_id == state.output_stream_id)
+                    if state.publish_source
+                        && !segmenters
+                            .values()
+                            .any(|other| other.output_stream_id == state.output_stream_id)
                     {
                         playlists.fin(state.output_stream_id);
                     }
                     tracing::info!(
-                        key = %stream.key,
                         rtmp_stream_id = stream.id,
                         output_stream_id = state.output_stream_id,
                         "RTMP ingest stream ended"
                     );
+                    telemetry.end_ingest_session("rtmp", stream.id, "ended");
+                } else if !was_rejected {
+                    telemetry.end_ingest_session("rtmp", stream.id, "ended");
                 }
-                telemetry.end_ingest_session("rtmp", stream.id, "ended");
             }
         }
     }
@@ -9285,9 +9854,15 @@ struct ContribStatusConfig {
     listeners: Vec<ListenerStatus>,
     alerts: Vec<ContribAlert>,
     telemetry: Arc<IngestTelemetry>,
+    transcoder: Option<Arc<TranscoderTelemetry>>,
 }
 
 impl ContribStatusConfig {
+    fn with_transcoder(mut self, transcoder: Option<Arc<TranscoderTelemetry>>) -> Self {
+        self.transcoder = transcoder;
+        self
+    }
+
     fn from_args(args: &Args, telemetry: Arc<IngestTelemetry>) -> Self {
         let advertised_hls_stream_id = advertised_hls_stream_id(args);
         let listeners = vec![
@@ -9439,6 +10014,7 @@ impl ContribStatusConfig {
             listeners,
             alerts,
             telemetry,
+            transcoder: None,
         }
     }
 
@@ -9463,6 +10039,7 @@ impl ContribStatusConfig {
             hls: self.hls.clone(),
             fec: self.fec.clone(),
             listeners: self.listeners.clone(),
+            transcoder: self.transcoder.as_ref().map(|t| t.snapshot()),
             runtime,
             alerts,
             health,
@@ -10857,6 +11434,8 @@ struct ContribStatusSnapshot {
     hls: HlsStatus,
     fec: FecStatus,
     listeners: Vec<ListenerStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transcoder: Option<TranscoderStatusSnapshot>,
     runtime: IngestRuntimeSnapshot,
     alerts: Vec<ContribAlert>,
     health: ContribHealthStatus,
@@ -11544,12 +12123,16 @@ impl ListenerStatus {
             enabled: args.srt_bind.is_some(),
             bind: args.srt_bind.map(|bind| bind.to_string()),
             output_stream_id: args.srt_stream_id.to_string(),
-            buffer_ms: None,
+            buffer_ms: Some(u64::from(args.srt_latency_ms)),
             reorder_deadline_ms: None,
             reorder_capacity: None,
             output_hls_path: format!("/{}/stream.m3u8", args.srt_stream_id),
-            backend: None,
-            profile: None,
+            backend: Some("libsrt"),
+            profile: if args.srt_passphrase.is_some() {
+                Some("encrypted")
+            } else {
+                Some("live")
+            },
             flow_id: None,
         }
     }
@@ -11606,6 +12189,7 @@ struct ContribRouter {
     status: Arc<ContribStatusConfig>,
     node: Arc<NodeStatus>,
     publish_ingress_gate: Option<Arc<PublishIngressGate>>,
+    edge_auth: Option<EdgeAuthGate>,
     needletail_authorizer: Option<NeedletailSessionAuthorizer>,
     audio_epoch_hls_tx: Option<mpsc::Sender<AudioEpochHlsDatagram>>,
     audio_epoch_mesh_tx: Option<mpsc::Sender<QueuedAudioEpochIngressDatagram>>,
@@ -11630,12 +12214,90 @@ impl ContribRouter {
             status,
             node,
             publish_ingress_gate,
+            edge_auth: None,
             needletail_authorizer,
             audio_epoch_hls_tx,
             audio_epoch_mesh_tx,
             needletail_ingest_active: Arc::new(AtomicBool::new(false)),
         }
     }
+
+    fn with_edge_auth(mut self, edge_auth: Option<EdgeAuthGate>) -> Self {
+        self.edge_auth = edge_auth;
+        self
+    }
+}
+
+type EdgeAuthPollerHandle = (watch::Sender<bool>, tokio::task::JoinHandle<()>);
+
+fn init_edge_auth(args: &Args) -> Result<Option<(EdgeAuthGate, Option<EdgeAuthPollerHandle>)>> {
+    if args.edge_auth_url.is_none() && args.edge_auth_key.is_none() {
+        return Ok(None);
+    }
+
+    let initial = if let Some(raw_key) = args.edge_auth_key.as_deref() {
+        let (kid, key) = parse_edge_auth_key_arg(raw_key)
+            .map_err(|err| anyhow::anyhow!("invalid --edge-auth-key: {err}"))?;
+        AuthControlSnapshot::with_single_key(kid, key)
+    } else {
+        // Fail-closed until the first snapshot is fetched from `--edge-auth-url`.
+        AuthControlSnapshot::default()
+    };
+
+    let gate = EdgeAuthGate::new(initial);
+    let poller = if let Some(url) = args.edge_auth_url.clone() {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let mut cfg = SnapshotSyncConfig::new(url.clone());
+        cfg.bearer_token = args.edge_auth_bearer.clone();
+        let handle = spawn_snapshot_poller(gate.clone(), cfg, stop_rx);
+        info!(
+            edge_auth_url = %url,
+            has_static_key = args.edge_auth_key.is_some(),
+            has_bearer = args.edge_auth_bearer.is_some(),
+            "needletail edge-auth enabled (fail-closed) with 1s control-plane snapshot poller"
+        );
+        Some((stop_tx, handle))
+    } else {
+        info!("needletail edge-auth enabled (fail-closed) with static bootstrap key");
+        None
+    };
+
+    Ok(Some((gate, poller)))
+}
+
+fn is_ops_admin_path(path: &str) -> bool {
+    path.starts_with("/api/") || path == CONTRIB_METRICS_PATH
+}
+
+fn authorize_http_edge_ticket(
+    gate: &EdgeAuthGate,
+    req: &Request<()>,
+    required_perm: u8,
+    stream_id: u64,
+) -> std::result::Result<AuthorizedSession, AuthError> {
+    if req.headers().get_all(AUTHORIZATION).iter().count() > 1 {
+        return Err(AuthError::MalformedEncoding);
+    }
+    let auth_header = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok());
+    let token =
+        extract_ticket_from_http(auth_header, req.uri().query()).ok_or(AuthError::MissingToken)?;
+    gate.authorize_b64(token, required_perm, stream_id, unix_now_sec())
+}
+
+fn edge_auth_error_response(err: AuthError) -> HandlerResponse {
+    let body = serde_json::to_vec(&serde_json::json!({
+        "error": "edge_auth_rejected",
+        "reason": err.to_string(),
+    }))
+    .unwrap_or_else(|_| b"{\"error\":\"edge_auth_rejected\"}".to_vec());
+    response(
+        auth_error_http_status(err),
+        Some(Bytes::from(body)),
+        Some("application/json"),
+    )
 }
 
 #[derive(Clone)]
@@ -11948,6 +12610,13 @@ impl Router for ContribRouter {
         if req.method() != Method::GET && req.method() != Method::HEAD {
             return Ok(response(StatusCode::METHOD_NOT_ALLOWED, None, None));
         }
+        if let Some(gate) = self.edge_auth.as_ref() {
+            if is_ops_admin_path(req.uri().path()) {
+                if let Err(err) = authorize_http_edge_ticket(gate, &req, PERM_ADMIN, 0) {
+                    return Ok(edge_auth_error_response(err));
+                }
+            }
+        }
 
         match req.uri().path() {
             "/" => Ok(response(
@@ -11990,6 +12659,20 @@ impl Router for ContribRouter {
                 metrics.extend_from_slice(self.node.prometheus_metrics().as_bytes());
                 if let Some(gate) = &self.publish_ingress_gate {
                     metrics.extend_from_slice(gate.prometheus_metrics().as_bytes());
+                }
+                if let Some(gate) = &self.edge_auth {
+                    let snap = gate.metrics_snapshot();
+                    let extra = format!(
+                        "av_contrib_edge_auth_cache_hits_total {}\n\
+                         av_contrib_edge_auth_mac_verifications_total {}\n\
+                         av_contrib_edge_auth_rejections_total {}\n\
+                         av_contrib_edge_auth_snapshot_version {}\n",
+                        snap.cache_hits,
+                        snap.mac_verifications,
+                        snap.rejections,
+                        snap.snapshot_version,
+                    );
+                    metrics.extend_from_slice(extra.as_bytes());
                 }
                 Ok(response(
                     StatusCode::OK,
@@ -12034,36 +12717,56 @@ impl Router for ContribRouter {
             if req.method() != Method::POST {
                 return Ok(response(StatusCode::METHOD_NOT_ALLOWED, None, None));
             }
-            let Some(authorizer) = self.needletail_authorizer.as_ref() else {
-                return Ok(needletail_ingest_response(StatusCode::SERVICE_UNAVAILABLE));
-            };
             let Some(audio_epoch_hls_tx) = self.audio_epoch_hls_tx.as_ref() else {
                 return Ok(needletail_ingest_response(StatusCode::SERVICE_UNAVAILABLE));
             };
             // Absent with --aep1-shared-recovery: the LL-HLS worker then
             // feeds the mesh lane with the epochs it recovers.
             let audio_epoch_mesh_tx = self.audio_epoch_mesh_tx.as_ref();
-            if req.headers().get_all(AUTHORIZATION).iter().count() != 1 {
-                return Ok(needletail_ingest_response(StatusCode::UNAUTHORIZED));
-            }
-            let bearer = match parse_bearer_header(
-                req.headers()
-                    .get(AUTHORIZATION)
-                    .map(|value| value.as_bytes()),
-            ) {
-                Ok(value) => value,
-                Err(_) => return Ok(needletail_ingest_response(StatusCode::UNAUTHORIZED)),
-            };
-            let (session_id, endpoint_id) = match needletail_ingest_query(req.uri().query()) {
-                Ok(value) => value,
-                Err(status) => return Ok(needletail_ingest_response(status)),
-            };
-            if let Err(status) = authorizer
-                .authorize(bearer, &session_id, &endpoint_id)
-                .await
-            {
-                return Ok(needletail_ingest_response(status));
-            }
+
+            let (edge_auth_session, expected_stream_id): (Option<AuthorizedSession>, u64) =
+                if let Some(gate) = self.edge_auth.as_ref() {
+                    let stream_id = match parse_stream_id_query(
+                        req.uri().query(),
+                        self.default_stream_id,
+                    ) {
+                        Ok(id) => id,
+                        Err(_) => return Ok(needletail_ingest_response(StatusCode::BAD_REQUEST)),
+                    };
+                    match authorize_http_edge_ticket(gate, &req, PERM_PUBLISH, stream_id) {
+                        Ok(session) => (Some(session), stream_id),
+                        Err(err) => {
+                            return Ok(needletail_ingest_response(auth_error_http_status(err)));
+                        }
+                    }
+                } else {
+                    let Some(authorizer) = self.needletail_authorizer.as_ref() else {
+                        return Ok(needletail_ingest_response(StatusCode::SERVICE_UNAVAILABLE));
+                    };
+                    if req.headers().get_all(AUTHORIZATION).iter().count() != 1 {
+                        return Ok(needletail_ingest_response(StatusCode::UNAUTHORIZED));
+                    }
+                    let bearer = match parse_bearer_header(
+                        req.headers()
+                            .get(AUTHORIZATION)
+                            .map(|value| value.as_bytes()),
+                    ) {
+                        Ok(value) => value,
+                        Err(_) => return Ok(needletail_ingest_response(StatusCode::UNAUTHORIZED)),
+                    };
+                    let (session_id, endpoint_id) = match needletail_ingest_query(req.uri().query())
+                    {
+                        Ok(value) => value,
+                        Err(status) => return Ok(needletail_ingest_response(status)),
+                    };
+                    if let Err(status) = authorizer
+                        .authorize(bearer, &session_id, &endpoint_id)
+                        .await
+                    {
+                        return Ok(needletail_ingest_response(status));
+                    }
+                    (None, authorizer.expected_stream_id)
+                };
             if req
                 .headers()
                 .get("x-needletail-ingest-preflight")
@@ -12093,6 +12796,25 @@ impl Router for ContribRouter {
             let mut datagrams = 0_u64;
             let mut payload_bytes = 0_u64;
             while let Some(next) = body.next().await {
+                if let (Some(gate), Some(session)) =
+                    (self.edge_auth.as_ref(), edge_auth_session.as_ref())
+                {
+                    if let Err(err) = check_session_alive_for_stream(
+                        gate,
+                        session,
+                        expected_stream_id,
+                        unix_now_sec(),
+                    ) {
+                        warn!(
+                            stream_id = expected_stream_id,
+                            tenant_id = session.tenant_id,
+                            session_id = session.session_id,
+                            error = %err,
+                            "HTTP /v1/ingest/aep1 stream revoked mid-stream by edge auth"
+                        );
+                        return Ok(needletail_ingest_response(auth_error_http_status(err)));
+                    }
+                }
                 let chunk = next?;
                 if pending.len().saturating_add(chunk.len()) > NEEDLETAIL_AEP1_MAX_BUFFER_BYTES {
                     return Ok(needletail_ingest_response(StatusCode::PAYLOAD_TOO_LARGE));
@@ -12133,7 +12855,7 @@ impl Router for ContribRouter {
             }
             let body = serde_json::to_vec(&serde_json::json!({
                 "accepted": true,
-                "streamId": authorizer.expected_stream_id.to_string(),
+                "streamId": expected_stream_id.to_string(),
                 "datagrams": datagrams,
                 "bytes": payload_bytes,
             }))
@@ -12161,10 +12883,37 @@ impl Router for ContribRouter {
 
             let stream_id = parse_stream_id_query(req.uri().query(), self.default_stream_id)
                 .map_err(ServerError::Config)?;
+            let edge_auth_session = if let Some(gate) = self.edge_auth.as_ref() {
+                match authorize_http_edge_ticket(gate, &req, PERM_PUBLISH, stream_id) {
+                    Ok(session) => Some(session),
+                    Err(err) => return Ok(edge_auth_error_response(err)),
+                }
+            } else {
+                None
+            };
             let mut chunks = 0u64;
             let mut bytes = 0u64;
             let mut datagrams = 0u64;
             while let Some(next) = body.next().await {
+                if let (Some(gate), Some(session)) =
+                    (self.edge_auth.as_ref(), edge_auth_session.as_ref())
+                {
+                    if let Err(err) = check_session_alive_for_stream(
+                        gate,
+                        session,
+                        stream_id,
+                        unix_now_sec(),
+                    ) {
+                        warn!(
+                            stream_id,
+                            tenant_id = session.tenant_id,
+                            session_id = session.session_id,
+                            error = %err,
+                            "HTTP /ingest stream revoked mid-stream by edge auth"
+                        );
+                        return Ok(edge_auth_error_response(err));
+                    }
+                }
                 let chunk = next?;
                 if chunk.is_empty() {
                     continue;
@@ -12218,6 +12967,14 @@ impl Router for ContribRouter {
                 now_unix_ms(),
             )
             .map_err(ServerError::Config)?;
+            let edge_auth_session = if let Some(gate) = self.edge_auth.as_ref() {
+                match authorize_http_edge_ticket(gate, &req, PERM_PUBLISH, params.stream_id) {
+                    Ok(session) => Some(session),
+                    Err(err) => return Ok(edge_auth_error_response(err)),
+                }
+            } else {
+                None
+            };
             let mut admission = None;
             let mut authorized_ack_metadata = None;
             if let Some(gate) = &self.publish_ingress_gate {
@@ -12275,6 +13032,18 @@ impl Router for ContribRouter {
             let Some(payload) = read_body_bytes_limited(&mut body, body_limit).await? else {
                 return Ok(payload_too_large_response(body_limit));
             };
+            if let (Some(gate), Some(session)) =
+                (self.edge_auth.as_ref(), edge_auth_session.as_ref())
+            {
+                if let Err(err) = check_session_alive_for_stream(
+                    gate,
+                    session,
+                    params.stream_id,
+                    unix_now_sec(),
+                ) {
+                    return Ok(edge_auth_error_response(err));
+                }
+            }
             if let (Some(gate), Some(lease)) = (
                 self.publish_ingress_gate.as_ref(),
                 admission.as_ref().and_then(|value| value.lease()),
@@ -12420,6 +13189,25 @@ impl Router for ContribRouter {
         mut stream_writer: Box<dyn StreamWriter>,
     ) -> HandlerResult<()> {
         if req.uri().path() == CONTRIB_STATUS_EVENTS_PATH {
+            let edge_auth_session = if let Some(gate) = self.edge_auth.as_ref() {
+                match authorize_http_edge_ticket(gate, &req, PERM_ADMIN, 0) {
+                    Ok(session) => Some(session),
+                    Err(err) => {
+                        stream_writer
+                            .send_response(
+                                Response::builder()
+                                    .status(auth_error_http_status(err))
+                                    .header("content-type", "application/json")
+                                    .body(())
+                                    .map_err(ServerError::Http)?,
+                            )
+                            .await?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                None
+            };
             let response = Response::builder()
                 .status(StatusCode::OK)
                 .header("content-type", "text/event-stream")
@@ -12431,6 +13219,13 @@ impl Router for ContribRouter {
             let mut ticker = interval(Duration::from_secs(1));
             ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
             loop {
+                if let (Some(gate), Some(session)) =
+                    (self.edge_auth.as_ref(), edge_auth_session.as_ref())
+                {
+                    if gate.is_session_alive(session, unix_now_sec()).is_err() {
+                        return Ok(());
+                    }
+                }
                 stream_writer.send_data(self.status.sse_event()?).await?;
                 ticker.tick().await;
             }
@@ -12549,6 +13344,13 @@ async fn main() -> Result<()> {
     validate_compiled_ingress_features(&args)?;
     let publish_ingress_gate = load_publish_ingress_gate()?;
     validate_enforced_ingress_adapters(&args, publish_ingress_gate.as_deref())?;
+    let (edge_auth_gate, edge_auth_poller) = match init_edge_auth(&args)? {
+        Some((gate, poller)) => (Some(gate), poller),
+        None => (None, None),
+    };
+    let udp_auth_table = edge_auth_gate
+        .as_ref()
+        .map(|_| Arc::new(Aep1UdpAuthTable::new()));
     let (cert, key) = load_tls(&args)?;
     let (publication_shutdown_tx, publication_shutdown_rx) = watch::channel(());
     let telemetry = Arc::new(IngestTelemetry::default());
@@ -12575,58 +13377,114 @@ async fn main() -> Result<()> {
         publication_shutdown_rx,
     );
     let (playlists, _chunk_cache, _m3u8_cache) = playlists::Playlists::new(playlist_options(&args));
-    #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
-    if args.quadra.derived_only && args.quadra.renditions.is_empty() {
-        bail!("--quadra-derived-only requires at least one --quadra-rendition");
+    let transcode_renditions = args.transcode.effective_renditions()?;
+    if args.transcode.derived_only && transcode_renditions.is_empty() {
+        bail!("--transcode-derived-only/--quadra-derived-only requires at least one --transcode-rendition/--quadra-rendition");
     }
-    #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
-    let rist_access_unit_sink: Option<Arc<dyn AccessUnitSink>> =
-        if args.quadra.renditions.is_empty() {
-            None
-        } else {
-            if args.rist_bind.is_none() {
-                bail!("--quadra-rendition requires --rist-bind");
+    let (transcode_sink, transcoder_telemetry): (
+        Option<Arc<dyn AccessUnitSink>>,
+        Option<Arc<TranscoderTelemetry>>,
+    ) = if transcode_renditions.is_empty() {
+        (None, None)
+    } else {
+        let mut ingest_protocols = Vec::new();
+        let mut source_stream_id = None;
+        if args.transcode.attaches_to_rist(&args) {
+            ingest_protocols.push("rist");
+            source_stream_id.get_or_insert(args.rist_stream_id);
+        }
+        if args.transcode.attaches_to_srt(&args) {
+            ingest_protocols.push("srt");
+            source_stream_id.get_or_insert(args.srt_stream_id);
+        }
+        if args.transcode.attaches_to_rtmp(&args) {
+            ingest_protocols.push("rtmp");
+            source_stream_id.get_or_insert(args.rtmp_stream_id);
+        }
+        if ingest_protocols.is_empty() {
+            bail!(
+                "--transcode-rendition/--quadra-rendition requires an enabled video ingest matching --transcode-source-ingest ({:?}): pass --rist-bind, --srt-bind, or --rtmp-bind",
+                args.transcode.source_ingest
+            );
+        }
+        let backend_kind = args.transcode.resolved_backend();
+        let backend: Arc<dyn VideoTranscoderBackend> = match backend_kind {
+            TranscodeBackendKind::NetintQuadra => {
+                #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
+                {
+                    Arc::new(NetintQuadraBackend::new(
+                        args.transcode.hardware_id,
+                        args.transcode.multicore_joint_mode,
+                    ))
+                }
+                #[cfg(not(all(feature = "quadra-renditions", target_os = "linux")))]
+                {
+                    bail!(
+                        "--transcode-backend netint-quadra requires Linux built with `--features quadra-renditions`"
+                    );
+                }
             }
-            let config = QuadraRenditionConfig {
-                source_stream_id: args.rist_stream_id,
-                source_width: args.quadra.source_width,
-                source_height: args.quadra.source_height,
-                frame_rate_millihertz: args.quadra.frame_rate_millihertz,
-                hardware_id: args.quadra.hardware_id,
-                queue_capacity: args.quadra.queue_capacity,
-                renditions: args.quadra.renditions.clone(),
-            };
-            config.validate().map_err(|error| {
-                anyhow::anyhow!("invalid Quadra rendition configuration: {error}")
-            })?;
-            let mut targets = Vec::with_capacity(config.renditions.len());
-            for spec in &config.renditions {
-                targets.push(QuadraRenditionTarget {
-                    spec: *spec,
-                    stream_idx: resolve_output_stream_idx(&playlists, spec.stream_id).await,
-                });
-            }
-            Some(
-                start_quadra_rendition_pipeline(
-                    config,
-                    targets,
-                    playlists.clone(),
-                    publisher.clone(),
-                    args.video_part_ms(),
-                )
-                .await
-                .map_err(|error| {
-                    anyhow::anyhow!("failed to start Quadra rendition pipeline: {error}")
-                })?,
-            )
+            TranscodeBackendKind::Passthrough => Arc::new(PassthroughBackend),
         };
-    #[cfg(all(feature = "quadra-renditions", target_os = "linux"))]
-    let rist_publish_source = !args.quadra.derived_only;
-    #[cfg(not(all(feature = "quadra-renditions", target_os = "linux")))]
-    let rist_access_unit_sink: Option<Arc<dyn AccessUnitSink>> = None;
-    #[cfg(not(all(feature = "quadra-renditions", target_os = "linux")))]
-    let rist_publish_source = true;
-    let status = Arc::new(ContribStatusConfig::from_args(&args, telemetry.clone()));
+        let config = RenditionPipelineConfig {
+            source_stream_id: source_stream_id.unwrap_or(args.stream_id),
+            backend: backend_kind,
+            source_width: args.transcode.source_width,
+            source_height: args.transcode.source_height,
+            auto_probe_source: !args.transcode.no_auto_probe_source,
+            frame_rate_millihertz: args.transcode.frame_rate_millihertz,
+            bit_depth: args.transcode.bit_depth,
+            hardware_id: args.transcode.hardware_id,
+            multicore_joint_mode: args.transcode.multicore_joint_mode,
+            queue_capacity: args.transcode.queue_capacity,
+            derived_only: args.transcode.derived_only,
+            ingest_protocols,
+            renditions: transcode_renditions,
+        };
+        config.validate().map_err(|error| {
+            anyhow::anyhow!("invalid rendition pipeline configuration: {error}")
+        })?;
+        let mut targets = Vec::with_capacity(config.renditions.len());
+        for spec in &config.renditions {
+            targets.push(RenditionTarget {
+                spec: *spec,
+                stream_idx: resolve_output_stream_idx(&playlists, spec.stream_id).await,
+            });
+        }
+        let started = start_rendition_pipeline(
+            config,
+            targets,
+            backend,
+            playlists.clone(),
+            publisher.clone(),
+            args.video_part_ms(),
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!("failed to start rendition pipeline: {error}"))?;
+        (Some(started.sink), Some(started.telemetry))
+    };
+    let rist_access_unit_sink = if args.transcode.attaches_to_rist(&args) {
+        transcode_sink.clone()
+    } else {
+        None
+    };
+    let srt_access_unit_sink = if args.transcode.attaches_to_srt(&args) {
+        transcode_sink.clone()
+    } else {
+        None
+    };
+    let rtmp_access_unit_sink = if args.transcode.attaches_to_rtmp(&args) {
+        transcode_sink.clone()
+    } else {
+        None
+    };
+    let rist_publish_source = !(rist_access_unit_sink.is_some() && args.transcode.derived_only);
+    let srt_publish_source = !(srt_access_unit_sink.is_some() && args.transcode.derived_only);
+    let rtmp_publish_source = !(rtmp_access_unit_sink.is_some() && args.transcode.derived_only);
+    let status = Arc::new(
+        ContribStatusConfig::from_args(&args, telemetry.clone())
+            .with_transcoder(transcoder_telemetry),
+    );
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     let rist_shutdown = if let Some(bind) = args.rist_bind {
         let output_stream_idx = resolve_output_stream_idx(&playlists, args.rist_stream_id).await;
@@ -12647,6 +13505,9 @@ async fn main() -> Result<()> {
                 rist_access_unit_sink,
                 rist_publish_source,
                 telemetry.clone(),
+                edge_auth_gate
+                    .clone()
+                    .zip(udp_auth_table.clone()),
                 shutdown_rx.clone(),
             )
             .await?,
@@ -12662,10 +13523,16 @@ async fn main() -> Result<()> {
                     bind,
                     output_stream_id: args.srt_stream_id,
                     min_part_ms: args.video_part_ms(),
+                    latency_ms: args.srt_latency_ms,
+                    passphrase: args.srt_passphrase.clone(),
+                    expected_stream_id: args.srt_expected_stream_id.clone(),
                 },
                 playlists.clone(),
                 publisher.clone(),
+                srt_access_unit_sink,
+                srt_publish_source,
                 telemetry.clone(),
+                edge_auth_gate.clone(),
                 shutdown_rx.clone(),
             )
             .await?,
@@ -12673,6 +13540,8 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    #[cfg(not(feature = "srt-ingest"))]
+    let _ = (srt_access_unit_sink, srt_publish_source);
     let (rtmp_shutdown, rtmp_finished, rtmp_task) = if let Some(bind) = args.rtmp_bind {
         let (up, finished, shutdown, rx) =
             start_rtmp_listener(key.clone(), bind)
@@ -12684,6 +13553,7 @@ async fn main() -> Result<()> {
         info!(
             bind = %bind,
             output_stream_id = args.rtmp_stream_id,
+            edge_auth = edge_auth_gate.is_some(),
             "RTMP contributor frontend listening"
         );
         let task = tokio::spawn(run_rtmp_hls_bridge(
@@ -12693,6 +13563,9 @@ async fn main() -> Result<()> {
             telemetry.clone(),
             args.rtmp_stream_id,
             args.video_part_ms(),
+            rtmp_access_unit_sink,
+            rtmp_publish_source,
+            edge_auth_gate.clone(),
         ));
         (Some(shutdown), Some(finished), Some(task))
     } else {
@@ -12816,6 +13689,10 @@ async fn main() -> Result<()> {
             aep1_shared_recovery = args.aep1_shared_recovery,
             "DAW media contributor ingest listening"
         );
+        let daw_edge_auth = edge_auth_gate
+            .clone()
+            .zip(udp_auth_table.clone())
+            .map(|(gate, table)| (gate, table, args.daw_hls_base_stream_id));
         let daw_media_task = if audio_hot.is_some() {
             // The socket moves to the hot runtime's own I/O driver.
             let socket = socket
@@ -12833,6 +13710,7 @@ async fn main() -> Result<()> {
                     forwarder,
                     audio_epoch_hls_tx,
                     audio_epoch_mesh_tx,
+                    daw_edge_auth,
                     shutdown_rx,
                 )
                 .await
@@ -12843,6 +13721,7 @@ async fn main() -> Result<()> {
                 forwarder.clone(),
                 Some(audio_epoch_hls_tx.clone()),
                 ingest_audio_epoch_mesh_tx.clone(),
+                daw_edge_auth,
                 shutdown_rx.clone(),
             ))
         };
@@ -12859,16 +13738,19 @@ async fn main() -> Result<()> {
         (None, None, None, None, None, None, None)
     };
     let needletail_authorizer = NeedletailSessionAuthorizer::from_environment(args.stream_id)?;
-    let router = Box::new(ContribRouter::new(
-        forwarder.clone(),
-        args.stream_id,
-        status,
-        Arc::clone(&node),
-        publish_ingress_gate,
-        needletail_authorizer,
-        router_audio_epoch_hls_tx,
-        router_audio_epoch_mesh_tx,
-    ));
+    let router = Box::new(
+        ContribRouter::new(
+            forwarder.clone(),
+            args.stream_id,
+            status,
+            Arc::clone(&node),
+            publish_ingress_gate,
+            needletail_authorizer,
+            router_audio_epoch_hls_tx,
+            router_audio_epoch_mesh_tx,
+        )
+        .with_edge_auth(edge_auth_gate),
+    );
     let server = H2H3Server::builder()
         .with_tls(cert, key)
         .with_port(args.http_port)
@@ -12989,6 +13871,10 @@ async fn main() -> Result<()> {
         // The HTTP server last: GET /api/node says `stopping` until here.
         let _ = handle.shutdown_tx.send(());
         let _ = handle.finished_rx.await;
+        if let Some((stop_tx, poller_task)) = edge_auth_poller {
+            let _ = stop_tx.send(true);
+            let _ = poller_task.await;
+        }
         left
     };
     tokio::select! {
@@ -14215,6 +15101,9 @@ mod tests {
             Arc::new(IngestTelemetry::default()),
             9,
             args.video_part_ms(),
+            None,
+            true,
+            None,
         ));
         // The encoder connects, drops and connects again on the same key.
         for connection in [1, 2] {
@@ -14396,6 +15285,9 @@ mod tests {
             Arc::new(IngestTelemetry::default()),
             9,
             args.video_part_ms(),
+            None,
+            true,
+            None,
         ));
         let old = RtmpStreamInfo {
             key: "9".to_owned(),
@@ -14473,6 +15365,9 @@ mod tests {
             Arc::new(IngestTelemetry::default()),
             9,
             args.video_part_ms(),
+            None,
+            true,
+            None,
         ));
         let stream = RtmpStreamInfo {
             key: "9".to_owned(),
@@ -15121,6 +16016,9 @@ mod tests {
             body_slots: 0,
             ended,
             bridge: None,
+            edge_auth_session: None,
+            edge_auth_stream_id: None,
+            revoked: false,
         };
         let mut bridges = HashMap::from([(2, state(Some(1), false)), (3, state(Some(3), false))]);
 
@@ -18274,6 +19172,9 @@ mod tests {
             rist_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 27_000))),
             rist_profile: RistProfile::Main,
             srt_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 27_001))),
+            srt_latency_ms: 120,
+            srt_passphrase: None,
+            srt_expected_stream_id: None,
             rtmp_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 19_350))),
             audio_part: None,
             fmp4_part_ms: Some(50),
@@ -18323,8 +19224,67 @@ mod tests {
             mlock: LockMode::Rings,
             malloc_tune: true,
             prefault: true,
+            edge_auth_url: None,
+            edge_auth_bearer: None,
+            edge_auth_key: None,
+            transcode: TranscodeCliArgs::default(),
         }
     }
+    #[test]
+    fn transcode_cli_accepts_srt_rist_and_legacy_quadra_aliases() {
+        let args = Args::try_parse_from([
+            "av-contrib",
+            "--srt-bind",
+            "0.0.0.0:27001",
+            "--srt-stream-id",
+            "1",
+            "--srt-latency-ms",
+            "80",
+            "--srt-passphrase",
+            "0123456789abcdef",
+            "--srt-expected-stream-id",
+            "live/1",
+            "--rist-bind",
+            "0.0.0.0:27000",
+            "--rist-stream-id",
+            "1",
+            "--quadra-rendition",
+            "101:1920x1080:7000000:8000000,102:1280x720:3500000:4000000:h265",
+            "--quadra-derived-only",
+            "--quadra-multicore-joint-mode",
+            "--transcode-source-ingest",
+            "auto",
+        ])
+        .expect("parse srt + rist + quadra flags");
+
+        assert_eq!(args.srt_latency_ms, 80);
+        assert_eq!(args.srt_passphrase.as_deref(), Some("0123456789abcdef"));
+        assert_eq!(args.srt_expected_stream_id.as_deref(), Some("live/1"));
+        assert!(args.transcode.derived_only);
+        assert!(args.transcode.multicore_joint_mode);
+        assert!(args.transcode.attaches_to_srt(&args));
+        assert!(args.transcode.attaches_to_rist(&args));
+        assert!(!args.transcode.attaches_to_rtmp(&args));
+        assert_eq!(args.transcode.renditions.len(), 2);
+        assert_eq!(args.transcode.renditions[0].stream_id, 101);
+        assert_eq!(args.transcode.renditions[1].stream_id, 102);
+
+        let srt_only = Args::try_parse_from([
+            "av-contrib",
+            "--srt-bind",
+            "0.0.0.0:27001",
+            "--rist-bind",
+            "0.0.0.0:27000",
+            "--transcode-source-ingest",
+            "srt",
+            "--transcode-rendition",
+            "101:1280x720:3500000:4000000",
+        ])
+        .expect("parse srt-only source ingest");
+        assert!(srt_only.transcode.attaches_to_srt(&srt_only));
+        assert!(!srt_only.transcode.attaches_to_rist(&srt_only));
+    }
+
     #[test]
     fn upload_response_config_passes_service_validation() {
         upload_response_config()
@@ -18473,6 +19433,9 @@ mod tests {
             rist_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 27_000))),
             rist_profile: RistProfile::Main,
             srt_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 27_001))),
+            srt_latency_ms: 120,
+            srt_passphrase: None,
+            srt_expected_stream_id: None,
             rtmp_bind: None,
             audio_part: None,
             fmp4_part_ms: Some(50),
@@ -18522,6 +19485,10 @@ mod tests {
             mlock: LockMode::Rings,
             malloc_tune: true,
             prefault: true,
+            edge_auth_url: None,
+            edge_auth_bearer: None,
+            edge_auth_key: None,
+            transcode: TranscodeCliArgs::default(),
         };
 
         let telemetry = Arc::new(IngestTelemetry::default());
@@ -19521,6 +20488,9 @@ mod tests {
             rist_bind: None,
             rist_profile: RistProfile::Main,
             srt_bind: None,
+            srt_latency_ms: 120,
+            srt_passphrase: None,
+            srt_expected_stream_id: None,
             rtmp_bind: None,
             audio_part: None,
             fmp4_part_ms: None,
@@ -19570,6 +20540,10 @@ mod tests {
             mlock: LockMode::Rings,
             malloc_tune: true,
             prefault: true,
+            edge_auth_url: None,
+            edge_auth_bearer: None,
+            edge_auth_key: None,
+            transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
         let forwarder = MeshForwarder::new(&args, Arc::clone(&telemetry))
@@ -19788,6 +20762,9 @@ mod tests {
             rist_bind: None,
             rist_profile: RistProfile::Main,
             srt_bind: None,
+            srt_latency_ms: 120,
+            srt_passphrase: None,
+            srt_expected_stream_id: None,
             rtmp_bind: None,
             audio_part: None,
             fmp4_part_ms: None,
@@ -19837,6 +20814,10 @@ mod tests {
             mlock: LockMode::Rings,
             malloc_tune: true,
             prefault: true,
+            edge_auth_url: None,
+            edge_auth_bearer: None,
+            edge_auth_key: None,
+            transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
         let forwarder = Arc::new(MeshForwarder::new(&args, telemetry).await.unwrap());
@@ -19852,6 +20833,7 @@ mod tests {
             forwarder,
             None,
             Some(audio_epoch_mesh_tx),
+            None,
             shutdown_rx,
         ));
 
@@ -19955,6 +20937,9 @@ mod tests {
             rist_bind: None,
             rist_profile: RistProfile::Main,
             srt_bind: None,
+            srt_latency_ms: 120,
+            srt_passphrase: None,
+            srt_expected_stream_id: None,
             rtmp_bind: None,
             audio_part: None,
             fmp4_part_ms: None,
@@ -20004,6 +20989,10 @@ mod tests {
             mlock: LockMode::Rings,
             malloc_tune: true,
             prefault: true,
+            edge_auth_url: None,
+            edge_auth_bearer: None,
+            edge_auth_key: None,
+            transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
         let forwarder = Arc::new(MeshForwarder::new(&args, telemetry).await.unwrap());
@@ -20019,6 +21008,7 @@ mod tests {
             forwarder,
             None,
             Some(audio_epoch_mesh_tx),
+            None,
             shutdown_rx,
         ));
 
@@ -22600,7 +23590,7 @@ mod tests {
                 Some("audio-hot-0"),
                 "the receive runs on the audio hot thread"
             );
-            run_daw_media_udp_ingest(socket, forwarder, Some(hls_tx), None, shutdown_rx).await
+            run_daw_media_udp_ingest(socket, forwarder, Some(hls_tx), None, None, shutdown_rx).await
         });
         let sender = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         // The receive hands anything with the AEP1 magic to the recovery.
@@ -22617,6 +23607,493 @@ mod tests {
         .await
         .expect("no AEP1 datagram reached the recovery");
         assert_eq!(received.bytes.as_ref(), datagram.as_slice());
+        let _ = shutdown_tx.send(());
+        task.await.unwrap().unwrap();
+    }
+
+    const EDGE_AUTH_TEST_KEY: [u8; 32] = [
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f,
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+        0x3f, 0x40,
+    ];
+
+    fn test_edge_auth_gate() -> EdgeAuthGate {
+        EdgeAuthGate::new(AuthControlSnapshot::with_single_key(3, EDGE_AUTH_TEST_KEY))
+    }
+
+    fn test_edge_ticket(
+        perms: u8,
+        stream_id: u64,
+        flags: u16,
+        tenant_id: u64,
+        grant_epoch: u32,
+    ) -> String {
+        let claims = needletail_edge_auth::EdgeTicketClaims {
+            version: needletail_edge_auth::TICKET_VERSION,
+            perms,
+            kid: 3,
+            flags,
+            tenant_id,
+            stream_id,
+            session_id: 0x00ab_cdef_1234_5678,
+            exp_sec: (unix_now_sec() + 3600) as u32,
+            grant_epoch,
+        };
+        needletail_edge_auth::sign_ticket_b64(&claims, &EDGE_AUTH_TEST_KEY)
+    }
+
+    #[test]
+    fn edge_auth_cli_args_parse_flags() {
+        let key_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            EDGE_AUTH_TEST_KEY,
+        );
+        let key_arg = format!("3:{key_b64}");
+        let args = Args::try_parse_from([
+            "av-contrib",
+            "--edge-auth-url",
+            "https://control.needletail.example/v1/edge-auth/snapshot",
+            "--edge-auth-bearer",
+            "secret-bearer",
+            "--edge-auth-key",
+            &key_arg,
+        ])
+        .expect("parse edge auth flags");
+        assert_eq!(
+            args.edge_auth_url.as_deref(),
+            Some("https://control.needletail.example/v1/edge-auth/snapshot")
+        );
+        assert_eq!(args.edge_auth_bearer.as_deref(), Some("secret-bearer"));
+        assert_eq!(args.edge_auth_key.as_deref(), Some(key_arg.as_str()));
+        let (kid, decoded) = parse_edge_auth_key_arg(&key_arg).unwrap();
+        assert_eq!((kid, decoded), (3, EDGE_AUTH_TEST_KEY));
+    }
+
+    #[tokio::test]
+    async fn edge_auth_gates_ops_routes_with_perm_admin_and_leaves_up_accessible() {
+        let args = contrib_status_args();
+        let telemetry = Arc::new(IngestTelemetry::default());
+        let forwarder = Arc::new(
+            MeshForwarder::new(&args, Arc::clone(&telemetry))
+                .await
+                .unwrap(),
+        );
+        let gate = test_edge_auth_gate();
+        let router = ContribRouter::new(
+            forwarder,
+            args.stream_id,
+            Arc::new(ContribStatusConfig::from_args(&args, telemetry)),
+            contributor_node(&args, identity_selftest(&args).unwrap()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .with_edge_auth(Some(gate.clone()));
+
+        let tenant_id = needletail_edge_auth::tenant_id_from_str("prj_ops_test");
+        let admin_tok = test_edge_ticket(
+            PERM_ADMIN,
+            0,
+            needletail_edge_auth::FLAG_WILDCARD_STREAM,
+            tenant_id,
+            1,
+        );
+        let pub_tok = test_edge_ticket(PERM_PUBLISH, 1, 0, tenant_id, 1);
+
+        // /up remains publicly accessible without a ticket.
+        let up = router
+            .route(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/up")
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up.status, StatusCode::OK);
+
+        // /api/* and /metrics reject missing tickets (401) and PERM_PUBLISH tickets (403).
+        for path in [CONTRIB_STATUS_PATH, CONTRIB_NODE_PATH, CONTRIB_METRICS_PATH] {
+            let unauth = router
+                .route(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(path)
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(unauth.status, StatusCode::UNAUTHORIZED, "path={path}");
+
+            let wrong_perm = router
+                .route(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(path)
+                        .header(AUTHORIZATION, format!("Bearer {pub_tok}"))
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(wrong_perm.status, StatusCode::FORBIDDEN, "path={path}");
+
+            let ok = router
+                .route(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(path)
+                        .header(AUTHORIZATION, format!("Bearer {admin_tok}"))
+                        .body(())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ok.status, StatusCode::OK, "path={path}");
+        }
+
+        // Revoking the tenant epoch immediately rejects the admin ticket.
+        let mut next = AuthControlSnapshot::with_single_key(3, EDGE_AUTH_TEST_KEY);
+        next.version = 2;
+        next.tenant_min_epoch.insert(tenant_id, 2);
+        assert!(gate.apply_snapshot(next));
+
+        let revoked = router
+            .route(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(CONTRIB_STATUS_PATH)
+                    .header(AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn edge_auth_gates_http_ingest_and_aep1_with_mid_stream_revocation() {
+        let mesh_sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut args = contrib_status_args();
+        args.mesh_fec_target = mesh_sink.local_addr().unwrap();
+        args.stream_id = 2001;
+        let telemetry = Arc::new(IngestTelemetry::default());
+        let forwarder = Arc::new(
+            MeshForwarder::new(&args, Arc::clone(&telemetry))
+                .await
+                .unwrap(),
+        );
+        let gate = test_edge_auth_gate();
+        let (hls_tx, mut hls_rx) = audio_epoch_hls_channel(16);
+        let router = Arc::new(
+            ContribRouter::new(
+                forwarder,
+                args.stream_id,
+                Arc::new(ContribStatusConfig::from_args(&args, telemetry)),
+                contributor_node(&args, identity_selftest(&args).unwrap()),
+                None,
+                None, // No AV_NEEDLETAIL_SESSION_API_BASE configured!
+                Some(hls_tx),
+                None,
+            )
+            .with_edge_auth(Some(gate.clone())),
+        );
+
+        let tenant_id = needletail_edge_auth::tenant_id_from_str("prj_http_ingest");
+        let pub_tok = test_edge_ticket(PERM_PUBLISH, 2001, 0, tenant_id, 5);
+        let listen_tok =
+            test_edge_ticket(needletail_edge_auth::PERM_LISTEN, 2001, 0, tenant_id, 5);
+
+        // /ingest rejects missing token (401) and PERM_LISTEN (403).
+        let unauth = router
+            .route_body(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/ingest?stream_id=2001")
+                    .body(())
+                    .unwrap(),
+                Box::pin(futures_util::stream::empty()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status, StatusCode::UNAUTHORIZED);
+
+        let listen_denied = router
+            .route_body(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/ingest?stream_id=2001&t={listen_tok}"))
+                    .body(())
+                    .unwrap(),
+                Box::pin(futures_util::stream::empty()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listen_denied.status, StatusCode::FORBIDDEN);
+
+        // /v1/ingest/aep1 accepts valid PERM_PUBLISH NTL1 ticket without AV_NEEDLETAIL_SESSION_API_BASE.
+        let aep1_payload = [MULTICHANNEL_AUDIO_TRANSPORT_MAGIC, &[1, 2, 3, 4]].concat();
+        let mut framed = Vec::with_capacity(4 + aep1_payload.len());
+        framed.extend_from_slice(&(aep1_payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&aep1_payload);
+        let ok_aep1 = router
+            .route_body(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{NEEDLETAIL_AEP1_INGEST_PATH}?t={pub_tok}"))
+                    .header("content-type", NEEDLETAIL_AEP1_CONTENT_TYPE)
+                    .body(())
+                    .unwrap(),
+                Box::pin(futures_util::stream::iter([Ok(Bytes::from(framed))])),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_aep1.status, StatusCode::ACCEPTED);
+        assert!(hls_rx.try_recv().is_ok());
+
+        // Mid-stream 1s revocation drops an active /ingest stream on the very next chunk.
+        let (chunk_tx, chunk_rx) = mpsc::channel::<Result<Bytes, ServerError>>(4);
+        let body: BodyStream = Box::pin(futures_util::stream::unfold(chunk_rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        }));
+        let router_clone = Arc::clone(&router);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/ingest?stream_id=2001")
+            .header(AUTHORIZATION, format!("Bearer {pub_tok}"))
+            .body(())
+            .unwrap();
+        let handle = tokio::spawn(async move { router_clone.route_body(req, body).await.unwrap() });
+
+        // First chunk succeeds while epoch 5 is allowed.
+        chunk_tx
+            .send(Ok(Bytes::from_static(b"chunk-1")))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Apply 1-second control snapshot bumping tenant_min_epoch to 6.
+        let mut revoked = AuthControlSnapshot::with_single_key(3, EDGE_AUTH_TEST_KEY);
+        revoked.version = 2;
+        revoked.tenant_min_epoch.insert(tenant_id, 6);
+        assert!(gate.apply_snapshot(revoked));
+
+        // Second chunk triggers immediate mid-stream 403 abort.
+        let _ = chunk_tx.send(Ok(Bytes::from_static(b"chunk-2"))).await;
+        drop(chunk_tx);
+
+        let resp = handle.await.unwrap();
+        assert_eq!(resp.status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn edge_auth_rtmp_rejects_unauthorized_and_revokes_mid_stream() {
+        let args = Args::try_parse_from(["av-contrib"]).unwrap();
+        let (publisher, mut receivers) = stamping_publisher(args.stamp_durations());
+        let publisher: Arc<dyn Fmp4PartPublisher> = Arc::new(publisher);
+        let (playlists, _, _) = playlists::Playlists::new(playlists::Options::default());
+        let gate = test_edge_auth_gate();
+        let (events, rx) = mpsc::channel(1_024);
+        let bridge = tokio::spawn(run_rtmp_hls_bridge(
+            rx,
+            playlists,
+            publisher,
+            Arc::new(IngestTelemetry::default()),
+            9,
+            args.video_part_ms(),
+            None,
+            true,
+            Some(gate.clone()),
+        ));
+
+        let tenant_id = needletail_edge_auth::tenant_id_from_str("prj_rtmp_test");
+        let listen_tok = test_edge_ticket(needletail_edge_auth::PERM_LISTEN, 9, 0, tenant_id, 1);
+        let pub_tok = test_edge_ticket(PERM_PUBLISH, 9, 0, tenant_id, 1);
+
+        // Unauthorized stream keys (bare numeric or PERM_LISTEN) produce zero published parts.
+        for (conn_id, key) in [(1, "9".to_owned()), (2, format!("9:{listen_tok}"))] {
+            let stream = RtmpStreamInfo { key, id: conn_id };
+            for index in 0..10 {
+                let mut au = aac_frame(index);
+                (au.pts, au.dts) = (index * 21, index * 21);
+                events
+                    .send(RtmpIngestEvent::AccessUnit {
+                        stream: stream.clone(),
+                        access_unit: au,
+                    })
+                    .await
+                    .unwrap();
+            }
+            events.send(RtmpIngestEvent::End { stream }).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(drained_numbers(&mut receivers).is_empty());
+
+        // Authorized PERM_PUBLISH key publishes, then stops immediately after tenant_min_epoch bump.
+        let authed = RtmpStreamInfo {
+            key: format!("9:{pub_tok}"),
+            id: 3,
+        };
+        for index in 0..15 {
+            let mut au = aac_frame(index);
+            (au.pts, au.dts) = (index * 21, index * 21);
+            events
+                .send(RtmpIngestEvent::AccessUnit {
+                    stream: authed.clone(),
+                    access_unit: au,
+                })
+                .await
+                .unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let before_revocation = drained_numbers(&mut receivers);
+        assert!(
+            !before_revocation.is_empty(),
+            "authorized RTMP stream must publish parts"
+        );
+
+        let mut revoked = AuthControlSnapshot::with_single_key(3, EDGE_AUTH_TEST_KEY);
+        revoked.version = 2;
+        revoked.tenant_min_epoch.insert(tenant_id, 2);
+        assert!(gate.apply_snapshot(revoked));
+
+        for index in 15..35 {
+            let mut au = aac_frame(index);
+            (au.pts, au.dts) = (index * 21, index * 21);
+            events
+                .send(RtmpIngestEvent::AccessUnit {
+                    stream: authed.clone(),
+                    access_unit: au,
+                })
+                .await
+                .unwrap();
+        }
+        events
+            .send(RtmpIngestEvent::End { stream: authed })
+            .await
+            .unwrap();
+        drop(events);
+        bridge.await.unwrap();
+
+        // Only at most one flushed tail part from `finish()` on revocation — none of frames 16..35.
+        let after_revocation = drained_numbers(&mut receivers);
+        assert!(
+            after_revocation.len() <= 1,
+            "revoked RTMP stream kept publishing: {after_revocation:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edge_auth_daw_udp_nta1_handshake_and_1s_revocation() {
+        let daw_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let daw_bind = daw_socket.local_addr().unwrap();
+        let args = contrib_status_args();
+        let telemetry = Arc::new(IngestTelemetry::default());
+        let forwarder = Arc::new(MeshForwarder::new(&args, telemetry).await.unwrap());
+        let (hls_tx, mut hls_rx) = audio_epoch_hls_channel(16);
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+
+        let gate = test_edge_auth_gate();
+        let table = Arc::new(Aep1UdpAuthTable::new());
+        let task = tokio::spawn(run_daw_media_udp_ingest(
+            daw_socket,
+            forwarder,
+            Some(hls_tx),
+            None,
+            Some((gate.clone(), Arc::clone(&table), 2001)),
+            shutdown_rx,
+        ));
+
+        let publisher_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let aep1_pkt = [MULTICHANNEL_AUDIO_TRANSPORT_MAGIC, &[9, 8, 7, 6]].concat();
+
+        // 1. Unauthenticated AEP1 datagram is dropped.
+        publisher_sock.send_to(&aep1_pkt, daw_bind).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(80), hls_rx.recv())
+                .await
+                .is_err(),
+            "unauthenticated AEP1 packet must be dropped"
+        );
+
+        let tenant_id = needletail_edge_auth::tenant_id_from_str("prj_daw_udp");
+        let mut reply = [0u8; 32];
+
+        // 2. NTA1 with PERM_LISTEN receives NTA1NO.
+        let listen_raw = needletail_edge_auth::sign_ticket(
+            &needletail_edge_auth::EdgeTicketClaims {
+                version: needletail_edge_auth::TICKET_VERSION,
+                perms: needletail_edge_auth::PERM_LISTEN,
+                kid: 3,
+                flags: 0,
+                tenant_id,
+                stream_id: 2001,
+                session_id: 101,
+                exp_sec: (unix_now_sec() + 3600) as u32,
+                grant_epoch: 4,
+            },
+            &EDGE_AUTH_TEST_KEY,
+        );
+        let mut bad_nta1 = [0u8; 60];
+        bad_nta1[..4].copy_from_slice(NTA1_AUTH_MAGIC);
+        bad_nta1[4..].copy_from_slice(&listen_raw);
+        publisher_sock.send_to(&bad_nta1, daw_bind).await.unwrap();
+        let (n, _) = timeout(Duration::from_secs(1), publisher_sock.recv_from(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[..n], NTA1_AUTH_NO);
+
+        // 3. NTA1 with PERM_PUBLISH receives NTA1OK and unlocks AEP1 ingest.
+        let pub_raw = needletail_edge_auth::sign_ticket(
+            &needletail_edge_auth::EdgeTicketClaims {
+                version: needletail_edge_auth::TICKET_VERSION,
+                perms: PERM_PUBLISH,
+                kid: 3,
+                flags: 0,
+                tenant_id,
+                stream_id: 2001,
+                session_id: 102,
+                exp_sec: (unix_now_sec() + 3600) as u32,
+                grant_epoch: 4,
+            },
+            &EDGE_AUTH_TEST_KEY,
+        );
+        let mut ok_nta1 = [0u8; 60];
+        ok_nta1[..4].copy_from_slice(NTA1_AUTH_MAGIC);
+        ok_nta1[4..].copy_from_slice(&pub_raw);
+        publisher_sock.send_to(&ok_nta1, daw_bind).await.unwrap();
+        let (n, _) = timeout(Duration::from_secs(1), publisher_sock.recv_from(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[..n], NTA1_AUTH_OK);
+
+        publisher_sock.send_to(&aep1_pkt, daw_bind).await.unwrap();
+        let received = timeout(Duration::from_secs(1), hls_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.bytes.as_ref(), aep1_pkt.as_slice());
+
+        // 4. 1-second tenant_min_epoch bump immediately drops subsequent AEP1 packets.
+        let mut revoked = AuthControlSnapshot::with_single_key(3, EDGE_AUTH_TEST_KEY);
+        revoked.version = 2;
+        revoked.tenant_min_epoch.insert(tenant_id, 5);
+        assert!(gate.apply_snapshot(revoked));
+
+        publisher_sock.send_to(&aep1_pkt, daw_bind).await.unwrap();
+        assert!(
+            timeout(Duration::from_millis(80), hls_rx.recv())
+                .await
+                .is_err(),
+            "revoked AEP1 publisher must be dropped immediately"
+        );
+
         let _ = shutdown_tx.send(());
         task.await.unwrap().unwrap();
     }

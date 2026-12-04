@@ -201,6 +201,17 @@ pub trait Fmp4PartPublisher: Send + Sync {
 
 #[async_trait::async_trait]
 pub trait AccessUnitSink: Send + Sync {
+    /// Notify the sink that a new ingest session has started on the source
+    /// stream (for example, an SRT/RIST/RTMP reconnect), carrying the
+    /// timestamp input domain and optional coordinated source epoch.
+    async fn begin_session(
+        &self,
+        _timestamp_input: TimestampInput,
+        _source_epoch: Option<u64>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
     async fn push_access_unit(&self, access_unit: AccessUnit) -> Result<(), String>;
 
     async fn finish(&self) -> Result<(), String> {
@@ -418,6 +429,18 @@ impl TsFmp4Bridge {
     /// publishes: its ingest session's.
     pub fn set_source_epoch(&mut self, source_epoch: u64) {
         self.segmenter.set_source_epoch(source_epoch);
+    }
+
+    /// Notify any attached access-unit sink that a new ingest session began.
+    pub async fn begin_sink_session(&self, source_epoch: Option<u64>) {
+        if let Some(sink) = &self.access_unit_sink {
+            if let Err(error) = sink
+                .begin_session(TimestampInput::Ticks90Khz, source_epoch)
+                .await
+            {
+                error!(error, "access-unit processing sink failed to start session");
+            }
+        }
     }
 
     pub async fn finish(&mut self) {
@@ -1658,7 +1681,7 @@ fn is_h264(stream_type: u8) -> bool {
     stream_type == PSI_STREAM_H264
 }
 
-fn is_supported_audio(stream_type: u8) -> bool {
+pub fn is_supported_audio(stream_type: u8) -> bool {
     matches!(
         stream_type,
         PSI_STREAM_AAC
@@ -1666,6 +1689,64 @@ fn is_supported_audio(stream_type: u8) -> bool {
             | PSI_STREAM_PRIVATE_DATA
             | access_unit::PSI_STREAM_AUDIO_OPUS
     )
+}
+
+/// Extract display `(width, height)` from the first valid H.264 SPS NALU in
+/// either Annex-B or 4-byte length-prefixed AVCC framing.
+pub fn probe_h264_dimensions(data: &[u8]) -> Option<(u16, u16)> {
+    match detect_h264_framing(data, 4) {
+        Some(H264Framing::AnnexB) => {
+            for nalu in h264::iterate_annex_b(data) {
+                if nalu.is_empty() || (nalu[0] & 0x80) != 0 {
+                    continue;
+                }
+                if (nalu[0] & NAL_UNIT_TYPE_MASK) == NAL_UNIT_TYPE_SEQUENCE_PARAMETER_SET {
+                    if let Ok((_, width, height)) = decode_h264_sps(nalu) {
+                        return Some((width, height));
+                    }
+                }
+            }
+            None
+        }
+        Some(H264Framing::Avcc) => {
+            let mut rest = data;
+            while let Ok(Some(nalu)) = next_h264_length_prefixed_nalu(&mut rest) {
+                if nalu.is_empty() || (nalu[0] & 0x80) != 0 {
+                    continue;
+                }
+                if (nalu[0] & NAL_UNIT_TYPE_MASK) == NAL_UNIT_TYPE_SEQUENCE_PARAMETER_SET {
+                    if let Ok((_, width, height)) = decode_h264_sps(nalu) {
+                        return Some((width, height));
+                    }
+                }
+            }
+            None
+        }
+        None => None,
+    }
+}
+
+/// Convert an H.264 access unit to Annex-B byte-stream framing (as expected by
+/// hardware decoders such as NETINT Quadra). Already-Annex-B buffers are copied
+/// unchanged; 4-byte length-prefixed AVCC buffers are converted with `00 00 00 01`
+/// start codes.
+pub fn h264_to_annex_b(data: &[u8]) -> Option<Vec<u8>> {
+    match detect_h264_framing(data, 4) {
+        Some(H264Framing::AnnexB) => Some(data.to_vec()),
+        Some(H264Framing::Avcc) => {
+            let mut out = Vec::with_capacity(data.len().saturating_add(16));
+            let mut rest = data;
+            while let Ok(Some(nalu)) = next_h264_length_prefixed_nalu(&mut rest) {
+                if nalu.is_empty() {
+                    continue;
+                }
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nalu);
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        None => None,
+    }
 }
 
 fn h264_display_dimensions(sps: &SequenceParameterSet) -> Option<(u16, u16)> {
