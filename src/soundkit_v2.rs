@@ -242,6 +242,16 @@ impl SoundKitV2EpochNormalizer {
         self.normalize_epoch(epoch).map(Some)
     }
 
+    /// Re-frame an epoch that another FEC receiver already recovered (the
+    /// LL-HLS worker's, with `--aep1-shared-recovery`): the same output as
+    /// [`Self::push_datagram`] gives for its last datagram.
+    pub fn push_recovered_epoch(
+        &mut self,
+        epoch: DecodedMultichannelAudioEpoch,
+    ) -> Result<Vec<Bytes>, String> {
+        self.normalize_epoch(epoch)
+    }
+
     fn normalize_epoch(
         &mut self,
         epoch: DecodedMultichannelAudioEpoch,
@@ -461,11 +471,9 @@ mod tests {
 
     #[test]
     fn concatenated_opus_packets_keep_individual_boundaries() {
-        let first = frame_soundkit_v2_packet(
-            metadata(EncodingFlag::Opus, 1, 0),
-            &[0x88, 0x11, 0x22],
-        )
-        .unwrap();
+        let first =
+            frame_soundkit_v2_packet(metadata(EncodingFlag::Opus, 1, 0), &[0x88, 0x11, 0x22])
+                .unwrap();
         let second = frame_soundkit_v2_packet(
             metadata(EncodingFlag::Opus, 2, 240),
             &[0x88, 0x33, 0x44, 0x55],
@@ -482,12 +490,57 @@ mod tests {
     }
 
     #[test]
-    fn rejects_truncated_or_corrupt_packets() {
-        let packet = frame_soundkit_v2_packet(
-            metadata(EncodingFlag::FLAC, 1, 0),
-            b"lossless-frame",
+    fn terminalize_accepts_one_ms_opus_custom_packets() {
+        let mut encoder = crate::opus_custom::new_lane_opus_encoder(
+            48_000,
+            2,
+            crate::opus_custom::LANE_DEFAULT_OPUS_FRAME_SAMPLES,
+            crate::opus_custom::LANE_DEFAULT_OPUS_BITRATE,
         )
         .unwrap();
+        let mut payload = vec![0u8; 1_500];
+        let len = encoder.encode_i16(&[0x100; 96], &mut payload).unwrap();
+        // CBR at 320 kb/s: 40 bytes, the signalling byte and 39 of CELT data.
+        assert_eq!(len, 40);
+        let packet = frame_soundkit_v2_packet(
+            SoundKitV2PacketMetadata {
+                frame_count: 48,
+                ..metadata(EncodingFlag::Opus, 7, 4_800)
+            },
+            &payload[..len],
+        )
+        .unwrap();
+        let group = DecodedMultichannelAudioGroup {
+            session_id: 1,
+            config_generation: 1,
+            epoch_id: 100,
+            pts_samples: 4_800,
+            sample_rate: 48_000,
+            frame_count: 48,
+            group_count: 1,
+            group_id: 0,
+            group_index: 0,
+            channel_start: 0,
+            channel_count: 2,
+            payload_kind: AudioPayloadKind::SoundKitV2,
+            sample_format: AudioSampleFormat::Unspecified,
+            flags: 0,
+            payload: packet.clone(),
+            raptorq_recovered_fragments: 0,
+        };
+        let terminal = terminalize_soundkit_group(group).unwrap();
+        assert_eq!(terminal.payload_kind, AudioPayloadKind::Opus);
+        assert_eq!(terminal.frame_count, 48);
+        // Opus keeps its SoundKit framing for the opaque rendition.
+        assert_eq!(terminal.payload, packet);
+        assert!(crate::opus_custom::is_custom_opus_frame(48_000, 48));
+    }
+
+    #[test]
+    fn rejects_truncated_or_corrupt_packets() {
+        let packet =
+            frame_soundkit_v2_packet(metadata(EncodingFlag::FLAC, 1, 0), b"lossless-frame")
+                .unwrap();
         assert!(SoundKitV2StreamRef::parse(&packet[..packet.len() - 1], true).is_err());
 
         let mut corrupt = packet.to_vec();
