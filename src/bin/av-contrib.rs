@@ -5906,6 +5906,34 @@ async fn run_audio_epoch_mesh_forward_worker(
     }
 }
 
+/// Extracts the exact rendition output `stream_id` (`base + format_offset + group_id`) from an
+/// AEP1/RQD2/MAE1 source datagram so stream-scoped `PERM_PUBLISH` tickets (minted by
+/// `POST /v1/publish` for Opus/FLAC/PCM streams) authorize strictly their own mesh stream ID.
+fn aep1_datagram_target_stream_id(datagram: &[u8], base_stream_id: u64) -> Option<u64> {
+    if datagram.len() < 36 || &datagram[0..4] != b"AEP1" || &datagram[4..8] != b"RQD2" {
+        return None;
+    }
+    let rqd2_flags = datagram[9];
+    let sym_offset = if (rqd2_flags & 2) != 0 { 44 } else { 36 };
+    if datagram.len() < sym_offset + 42 || &datagram[sym_offset..sym_offset + 4] != b"MAE1" {
+        return None;
+    }
+    let payload_kind = datagram[sym_offset + 5];
+    let format_offset: u64 = match payload_kind {
+        3 => 0,     // FLAC
+        2 => 1_000, // Opus / Opus Custom
+        1 => 2_000, // PCM
+        _ => return None,
+    };
+    let group_id = u16::from_le_bytes([datagram[sym_offset + 40], datagram[sym_offset + 41]]);
+    if u64::from(group_id) >= 1_000 {
+        return None;
+    }
+    base_stream_id
+        .checked_add(format_offset)?
+        .checked_add(u64::from(group_id))
+}
+
 struct DawMediaDecoderState {
     decoder: MediaFecDecoder,
     last_seen: Instant,
@@ -6009,12 +6037,22 @@ async fn run_daw_media_udp_ingest(
 
                 if is_audio_transport_datagram(datagram) {
                     if let Some((ref gate, ref auth_table, daw_base_stream_id)) = edge_auth {
-                        if let Err(err) = auth_table.check_peer(
-                            &peer,
-                            daw_base_stream_id,
-                            gate,
-                            unix_now_sec(),
-                        ) {
+                        let auth_result =
+                            if let Some(target_stream_id) =
+                                aep1_datagram_target_stream_id(datagram, daw_base_stream_id)
+                            {
+                                auth_table.check_peer(
+                                    &peer,
+                                    target_stream_id,
+                                    gate,
+                                    unix_now_sec(),
+                                )
+                            } else {
+                                // Repair symbols or non-MAE1 AEP1 control frames: verify peer holds a
+                                // live, unrevoked PERM_PUBLISH session in the auth table.
+                                auth_table.check_peer_alive(&peer, gate, unix_now_sec())
+                            };
+                        if let Err(err) = auth_result {
                             trace!(
                                 peer = %peer,
                                 stream_id = daw_base_stream_id,
