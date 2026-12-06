@@ -1660,6 +1660,15 @@ struct Args {
     #[arg(long, env = "NEEDLETAIL_ADMIN_BIND")]
     admin_bind: Option<SocketAddr>,
 
+    /// Optional control-plane URL receiving continuous `wavey.node-stats.v1` JSON
+    /// pushes every `--stats-push-interval-ms`.
+    #[arg(long, env = "NEEDLETAIL_STATS_PUSH_URL")]
+    stats_push_url: Option<String>,
+
+    /// Interval in ms between continuous node stats pushes (default 2000 ms).
+    #[arg(long, env = "NEEDLETAIL_STATS_PUSH_INTERVAL_MS", default_value_t = 2000)]
+    stats_push_interval_ms: u64,
+
     #[command(flatten)]
     transcode: TranscodeCliArgs,
 }
@@ -13869,6 +13878,84 @@ async fn main() -> Result<()> {
         router_audio_epoch_mesh_tx,
     )
     .with_edge_auth(edge_auth_gate);
+    let _stats_push_task = args.stats_push_url.clone().map(|push_url| {
+        let push_router = contrib_router.clone();
+        let interval_ms = args.stats_push_interval_ms.clamp(500, 60_000);
+        let bearer = args.edge_auth_bearer.clone();
+        let static_key = args
+            .edge_auth_key
+            .as_deref()
+            .and_then(|s| parse_edge_auth_key_arg(s).ok());
+        info!(url = %push_url, interval_ms, "continuous contributor stats push enabled");
+        tokio::spawn(async move {
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_millis(1800))
+                .build()
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    warn!(%err, "failed to build HTTP client for stats push");
+                    return;
+                }
+            };
+            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut fail_streak: u64 = 0;
+            loop {
+                ticker.tick().await;
+                let Ok(body) = push_router.unified_node_stats_json() else {
+                    continue;
+                };
+                let auth_header = if let Some(b) = bearer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(format!("Bearer {b}"))
+                } else if let Some((kid, key)) = static_key {
+                    let now = unix_now_sec();
+                    let claims = needletail_edge_auth::EdgeTicketClaims {
+                        version: needletail_edge_auth::TICKET_VERSION,
+                        perms: needletail_edge_auth::PERM_ADMIN,
+                        kid,
+                        flags: needletail_edge_auth::FLAG_WILDCARD_STREAM,
+                        tenant_id: 0,
+                        stream_id: 0,
+                        session_id: now,
+                        exp_sec: now.saturating_add(60).min(u64::from(u32::MAX)) as u32,
+                        grant_epoch: 1,
+                    };
+                    let ticket = needletail_edge_auth::sign_ticket_b64(&claims, &key);
+                    Some(format!("Bearer {ticket}"))
+                } else {
+                    None
+                };
+                let mut req = client
+                    .post(&push_url)
+                    .header("content-type", "application/json")
+                    .body(body);
+                if let Some(auth) = auth_header {
+                    req = req.header("authorization", auth);
+                }
+                match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        if fail_streak > 0 {
+                            info!(url = %push_url, "continuous contributor stats push recovered");
+                            fail_streak = 0;
+                        }
+                    }
+                    Ok(resp) => {
+                        fail_streak += 1;
+                        if fail_streak == 1 || fail_streak % 30 == 0 {
+                            warn!(url = %push_url, status = %resp.status(), fail_streak, "contributor stats push rejected");
+                        }
+                    }
+                    Err(err) => {
+                        fail_streak += 1;
+                        if fail_streak == 1 || fail_streak % 30 == 0 {
+                            warn!(url = %push_url, %err, fail_streak, "contributor stats push failed");
+                        }
+                    }
+                }
+            }
+        })
+    });
     let _admin_shutdown = if let Some(admin_bind) = args.admin_bind {
         let admin_server = H2H3Server::builder()
             .with_tls(cert.clone(), key.clone())
@@ -19362,6 +19449,8 @@ mod tests {
             edge_auth_bearer: None,
             edge_auth_key: None,
             admin_bind: None,
+            stats_push_url: None,
+            stats_push_interval_ms: 2000,
             transcode: TranscodeCliArgs::default(),
         }
     }
@@ -19624,6 +19713,8 @@ mod tests {
             edge_auth_bearer: None,
             edge_auth_key: None,
             admin_bind: None,
+            stats_push_url: None,
+            stats_push_interval_ms: 2000,
             transcode: TranscodeCliArgs::default(),
         };
 
@@ -20680,6 +20771,8 @@ mod tests {
             edge_auth_bearer: None,
             edge_auth_key: None,
             admin_bind: None,
+            stats_push_url: None,
+            stats_push_interval_ms: 2000,
             transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
@@ -20955,6 +21048,8 @@ mod tests {
             edge_auth_bearer: None,
             edge_auth_key: None,
             admin_bind: None,
+            stats_push_url: None,
+            stats_push_interval_ms: 2000,
             transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
@@ -21131,6 +21226,8 @@ mod tests {
             edge_auth_bearer: None,
             edge_auth_key: None,
             admin_bind: None,
+            stats_push_url: None,
+            stats_push_interval_ms: 2000,
             transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
