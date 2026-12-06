@@ -9,6 +9,7 @@ pub mod hop_journal;
 pub mod identity;
 pub mod ingress_authorization;
 pub mod memory;
+pub mod node_stats;
 pub mod node_status;
 pub mod opus_custom;
 pub mod part_answers;

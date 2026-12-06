@@ -119,6 +119,7 @@ const NEEDLETAIL_AEP1_MAX_DATAGRAM_BYTES: usize = 16 * 1024;
 const NEEDLETAIL_AEP1_MAX_BUFFER_BYTES: usize = 256 * 1024;
 const CONTRIB_STATUS_PATH: &str = "/api/status";
 const CONTRIB_NODE_PATH: &str = "/api/node";
+const CONTRIB_NODE_STATS_PATH: &str = "/api/node/stats";
 const CONTRIB_STATUS_EVENTS_PATH: &str = "/api/status/events";
 /// The stall journal, D-hunt 2.1's NDJSON (`?since_us=`).
 const CONTRIB_STALLS_PATH: &str = "/api/stalls";
@@ -1652,6 +1653,12 @@ struct Args {
     /// `needletail-edge-auth` across all ingest and ops endpoints.
     #[arg(long, env = "NEEDLETAIL_EDGE_AUTH_KEY")]
     edge_auth_key: Option<String>,
+
+    /// Optional separate bind address (e.g. `127.0.0.1:19449`) serving admin/ops
+    /// routes (`/api/*`, `/metrics`, `/up`) without a ticket on loopback/private
+    /// interfaces while the public listener enforces `PERM_ADMIN` edge-auth tickets.
+    #[arg(long, env = "NEEDLETAIL_ADMIN_BIND")]
+    admin_bind: Option<SocketAddr>,
 
     #[command(flatten)]
     transcode: TranscodeCliArgs,
@@ -12221,6 +12228,7 @@ struct ContribActivity {
     seen_unix_ms: u64,
 }
 
+#[derive(Clone)]
 struct ContribRouter {
     forwarder: Arc<MeshForwarder>,
     default_stream_id: u64,
@@ -12232,6 +12240,8 @@ struct ContribRouter {
     audio_epoch_hls_tx: Option<mpsc::Sender<AudioEpochHlsDatagram>>,
     audio_epoch_mesh_tx: Option<mpsc::Sender<QueuedAudioEpochIngressDatagram>>,
     needletail_ingest_active: Arc<AtomicBool>,
+    host_stats: Arc<av_contrib::node_stats::HostStatsSampler>,
+    admin_only: bool,
 }
 
 impl ContribRouter {
@@ -12257,12 +12267,65 @@ impl ContribRouter {
             audio_epoch_hls_tx,
             audio_epoch_mesh_tx,
             needletail_ingest_active: Arc::new(AtomicBool::new(false)),
+            host_stats: av_contrib::node_stats::HostStatsSampler::spawn(),
+            admin_only: false,
         }
     }
 
     fn with_edge_auth(mut self, edge_auth: Option<EdgeAuthGate>) -> Self {
         self.edge_auth = edge_auth;
         self
+    }
+
+    fn with_admin_only(mut self, admin_only: bool) -> Self {
+        self.admin_only = admin_only;
+        self
+    }
+
+    fn unified_node_stats_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let host = self.host_stats.snapshot();
+        let vpu = self.host_stats.vpu_snapshot();
+        let node_rep = self.node.report();
+        let status_val = serde_json::to_value(self.status.snapshot()).unwrap_or(serde_json::Value::Null);
+        let auth = match self.edge_auth.as_ref() {
+            Some(gate) => {
+                let snap = gate.metrics_snapshot();
+                serde_json::json!({
+                    "enabled": true,
+                    "snapshot_version": snap.snapshot_version,
+                    "cache_hits": snap.cache_hits,
+                    "mac_verifications": snap.mac_verifications,
+                    "rejections": snap.rejections,
+                })
+            }
+            None => serde_json::json!({
+                "enabled": false,
+                "snapshot_version": 0,
+                "cache_hits": 0,
+                "mac_verifications": 0,
+                "rejections": 0,
+            }),
+        };
+        let payload = serde_json::json!({
+            "schema": av_contrib::node_stats::NODE_STATS_SCHEMA,
+            "identity": {
+                "service": "av-contrib",
+                "node_id": node_rep.node_id,
+                "region": node_rep.region,
+                "role": "contributor",
+                "hostname": self.host_stats.hostname(),
+                "pid": host.process.pid,
+                "uptime_s": self.host_stats.uptime_s(),
+                "sampled_unix_ms": host.sampled_unix_ms,
+            },
+            "host": host,
+            "media": {
+                "status": status_val,
+                "vpu": vpu,
+                "auth": auth,
+            }
+        });
+        serde_json::to_vec(&payload)
     }
 }
 
@@ -12648,12 +12711,16 @@ impl Router for ContribRouter {
         if req.method() != Method::GET && req.method() != Method::HEAD {
             return Ok(response(StatusCode::METHOD_NOT_ALLOWED, None, None));
         }
-        if let Some(gate) = self.edge_auth.as_ref() {
-            if is_ops_admin_path(req.uri().path()) {
-                if let Err(err) = authorize_http_edge_ticket(gate, &req, PERM_ADMIN, 0) {
-                    return Ok(edge_auth_error_response(err));
+        if !self.admin_only {
+            if let Some(gate) = self.edge_auth.as_ref() {
+                if is_ops_admin_path(req.uri().path()) {
+                    if let Err(err) = authorize_http_edge_ticket(gate, &req, PERM_ADMIN, 0) {
+                        return Ok(edge_auth_error_response(err));
+                    }
                 }
             }
+        } else if !is_ops_admin_path(req.uri().path()) && req.uri().path() != "/up" {
+            return Ok(response(StatusCode::NOT_FOUND, None, None));
         }
 
         match req.uri().path() {
@@ -12667,6 +12734,16 @@ impl Router for ContribRouter {
             CONTRIB_NODE_PATH => {
                 // The report of the last sample, at most 100 ms old.
                 let json = serde_json::to_vec(self.node.report().as_ref())
+                    .map_err(|err| ServerError::Handler(Box::new(err)))?;
+                Ok(response(
+                    StatusCode::OK,
+                    Some(Bytes::from(json)),
+                    Some("application/json"),
+                ))
+            }
+            CONTRIB_NODE_STATS_PATH => {
+                let json = self
+                    .unified_node_stats_json()
                     .map_err(|err| ServerError::Handler(Box::new(err)))?;
                 Ok(response(
                     StatusCode::OK,
@@ -12695,6 +12772,11 @@ impl Router for ContribRouter {
             CONTRIB_METRICS_PATH => {
                 let mut metrics = self.status.prometheus_metrics_async().await.to_vec();
                 metrics.extend_from_slice(self.node.prometheus_metrics().as_bytes());
+                metrics.extend_from_slice(
+                    self.host_stats
+                        .prometheus_metrics("av_contrib")
+                        .as_bytes(),
+                );
                 if let Some(gate) = &self.publish_ingress_gate {
                     metrics.extend_from_slice(gate.prometheus_metrics().as_bytes());
                 }
@@ -13776,25 +13858,39 @@ async fn main() -> Result<()> {
         (None, None, None, None, None, None, None)
     };
     let needletail_authorizer = NeedletailSessionAuthorizer::from_environment(args.stream_id)?;
-    let router = Box::new(
-        ContribRouter::new(
-            forwarder.clone(),
-            args.stream_id,
-            status,
-            Arc::clone(&node),
-            publish_ingress_gate,
-            needletail_authorizer,
-            router_audio_epoch_hls_tx,
-            router_audio_epoch_mesh_tx,
-        )
-        .with_edge_auth(edge_auth_gate),
-    );
+    let contrib_router = ContribRouter::new(
+        forwarder.clone(),
+        args.stream_id,
+        status,
+        Arc::clone(&node),
+        publish_ingress_gate,
+        needletail_authorizer,
+        router_audio_epoch_hls_tx,
+        router_audio_epoch_mesh_tx,
+    )
+    .with_edge_auth(edge_auth_gate);
+    let _admin_shutdown = if let Some(admin_bind) = args.admin_bind {
+        let admin_server = H2H3Server::builder()
+            .with_tls(cert.clone(), key.clone())
+            .with_bind_address(admin_bind.ip())
+            .with_port(admin_bind.port())
+            .enable_h2(true)
+            .enable_h3(false)
+            .with_router(Box::new(contrib_router.clone().with_admin_only(true)))
+            .build()?;
+        let ah = admin_server.start().await?;
+        let _ = ah.ready_rx.await;
+        println!("admin:   https://{admin_bind}/api/node/stats");
+        Some(ah.shutdown_tx)
+    } else {
+        None
+    };
     let server = H2H3Server::builder()
         .with_tls(cert, key)
         .with_port(args.http_port)
         .enable_h2(true)
         .enable_h3(true)
-        .with_router(router)
+        .with_router(Box::new(contrib_router))
         .build()?;
     let handle = server.start().await?;
     let _ = handle.ready_rx.await;
@@ -19265,6 +19361,7 @@ mod tests {
             edge_auth_url: None,
             edge_auth_bearer: None,
             edge_auth_key: None,
+            admin_bind: None,
             transcode: TranscodeCliArgs::default(),
         }
     }
@@ -19526,6 +19623,7 @@ mod tests {
             edge_auth_url: None,
             edge_auth_bearer: None,
             edge_auth_key: None,
+            admin_bind: None,
             transcode: TranscodeCliArgs::default(),
         };
 
@@ -20581,6 +20679,7 @@ mod tests {
             edge_auth_url: None,
             edge_auth_bearer: None,
             edge_auth_key: None,
+            admin_bind: None,
             transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
@@ -20855,6 +20954,7 @@ mod tests {
             edge_auth_url: None,
             edge_auth_bearer: None,
             edge_auth_key: None,
+            admin_bind: None,
             transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
@@ -21030,6 +21130,7 @@ mod tests {
             edge_auth_url: None,
             edge_auth_bearer: None,
             edge_auth_key: None,
+            admin_bind: None,
             transcode: TranscodeCliArgs::default(),
         };
         let telemetry = Arc::new(IngestTelemetry::default());
