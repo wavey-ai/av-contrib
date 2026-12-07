@@ -189,7 +189,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "av-contrib"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "access-unit",
  "anyhow",
@@ -198,7 +198,7 @@ dependencies = [
  "av-hls",
  "av-traits",
  "av-upload-response",
- "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=659a5e4ea629226df00fc551583c563108c14c71)",
+ "av-web-service 0.2.0",
  "base64",
  "bytes",
  "clap 4.6.3",
@@ -254,7 +254,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d918cf4c1258276146c4457e7012516a955d142ef4b7f2ab47fd0250131474c2"
 dependencies = [
  "async-trait",
- "av-web-service 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "av-web-service 0.1.0",
  "bytes",
  "env_logger",
  "flate2",
@@ -283,18 +283,18 @@ source = "git+https://github.com/wavey-ai/av-rs.git?rev=fe1342454a6aad796066fd18
 
 [[package]]
 name = "av-upload-response"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=659a5e4ea629226df00fc551583c563108c14c71#659a5e4ea629226df00fc551583c563108c14c71"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
 dependencies = [
  "anyhow",
  "async-trait",
- "av-web-service 0.1.0 (git+https://github.com/wavey-ai/web-services.git?rev=659a5e4ea629226df00fc551583c563108c14c71)",
+ "av-web-service 0.2.0",
  "base64",
  "bytes",
  "futures-util",
  "getrandom 0.3.4",
  "http",
- "http-pack 0.1.0 (git+https://github.com/wavey-ai/http-pack.git?rev=a4094dc3db7a105d2f71686983ff61b68b91205e)",
+ "http-pack 0.2.0",
  "hyper",
  "hyper-util",
  "mio",
@@ -336,7 +336,7 @@ dependencies = [
  "h3-webtransport",
  "http",
  "http-body-util",
- "http-pack 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "http-pack 0.1.0",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -349,7 +349,7 @@ dependencies = [
  "serde_json",
  "structopt",
  "thiserror 2.0.19",
- "tls-helpers 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tls-helpers 0.2.0",
  "tokio",
  "tokio-tungstenite",
  "tracing",
@@ -362,8 +362,8 @@ dependencies = [
 
 [[package]]
 name = "av-web-service"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=659a5e4ea629226df00fc551583c563108c14c71#659a5e4ea629226df00fc551583c563108c14c71"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -383,7 +383,7 @@ dependencies = [
  "h3-webtransport",
  "http",
  "http-body-util",
- "http-pack 0.1.0 (git+https://github.com/wavey-ai/http-pack.git?rev=a4094dc3db7a105d2f71686983ff61b68b91205e)",
+ "http-pack 0.2.0",
  "hyper",
  "hyper-rustls",
  "hyper-util",
@@ -399,7 +399,7 @@ dependencies = [
  "sha2 0.11.1",
  "socket2",
  "thiserror 2.0.19",
- "tls-helpers 0.2.0 (git+https://github.com/wavey-ai/tls-helpers.git?rev=3106e9f5f71b62410b826144011057b67446a7a2)",
+ "tls-helpers 0.3.0",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
@@ -415,8 +415,8 @@ dependencies = [
 
 [[package]]
 name = "av-web-service-core"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=659a5e4ea629226df00fc551583c563108c14c71#659a5e4ea629226df00fc551583c563108c14c71"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
 dependencies = [
  "bytes",
  "futures-core",
@@ -1635,8 +1635,8 @@ dependencies = [
 
 [[package]]
 name = "http-pack"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/http-pack.git?rev=a4094dc3db7a105d2f71686983ff61b68b91205e#a4094dc3db7a105d2f71686983ff61b68b91205e"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/http-pack.git?rev=5769ea70e4f91f7e2699582b879dc0417994828a#5769ea70e4f91f7e2699582b879dc0417994828a"
 dependencies = [
  "bytes",
  "h3",
@@ -2082,8 +2082,8 @@ dependencies = [
 
 [[package]]
 name = "media-capability"
-version = "0.1.1"
-source = "git+https://github.com/wavey-ai/needletail.git?rev=2d0c90d638b4b2cd3e454ab76f8db6056750aacb#2d0c90d638b4b2cd3e454ab76f8db6056750aacb"
+version = "0.1.2"
+source = "git+https://github.com/wavey-ai/needletail.git?rev=d0e05578394c3fe3c0094bc81d628a7bd0aabda5#d0e05578394c3fe3c0094bc81d628a7bd0aabda5"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -2203,8 +2203,8 @@ dependencies = [
 
 [[package]]
 name = "needletail-edge-auth"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/needletail.git?rev=2d0c90d638b4b2cd3e454ab76f8db6056750aacb#2d0c90d638b4b2cd3e454ab76f8db6056750aacb"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/needletail.git?rev=d0e05578394c3fe3c0094bc81d628a7bd0aabda5#d0e05578394c3fe3c0094bc81d628a7bd0aabda5"
 dependencies = [
  "arc-swap",
  "base64",
@@ -2435,7 +2435,7 @@ dependencies = [
  "chrono",
  "flate2",
  "thiserror 1.0.69",
- "tls-helpers 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tls-helpers 0.2.0",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -2452,7 +2452,7 @@ dependencies = [
  "chrono",
  "flate2",
  "thiserror 1.0.69",
- "tls-helpers 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tls-helpers 0.2.0",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -2470,7 +2470,7 @@ dependencies = [
  "flate2",
  "media-object",
  "thiserror 1.0.69",
- "tls-helpers 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tls-helpers 0.2.0",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -3052,8 +3052,8 @@ dependencies = [
 
 [[package]]
 name = "rtmp-ingress"
-version = "0.1.1"
-source = "git+https://github.com/wavey-ai/rtmp-ingress.git?rev=5fe6be14ed78b30d61169c9289fa8a883dd140ab#5fe6be14ed78b30d61169c9289fa8a883dd140ab"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/rtmp-ingress.git?rev=caf5e60c3d8925f3dbadf27f3dc010d549c13503#caf5e60c3d8925f3dbadf27f3dc010d549c13503"
 dependencies = [
  "access-unit",
  "bytes",
@@ -3887,8 +3887,8 @@ dependencies = [
 
 [[package]]
 name = "tls-helpers"
-version = "0.2.0"
-source = "git+https://github.com/wavey-ai/tls-helpers.git?rev=3106e9f5f71b62410b826144011057b67446a7a2#3106e9f5f71b62410b826144011057b67446a7a2"
+version = "0.3.0"
+source = "git+https://github.com/wavey-ai/tls-helpers.git?rev=63dfdb206ffe85a4a2f1c89cdd3e743a3e935e99#63dfdb206ffe85a4a2f1c89cdd3e743a3e935e99"
 dependencies = [
  "base64",
  "rustls 0.23.42",
