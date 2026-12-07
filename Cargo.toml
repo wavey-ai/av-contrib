@@ -51,9 +51,9 @@ raptorq = "2.0.1"
 relay-session = "0.1.1"
 # rist-rs pin (main). Bump both lines together, and keep
 # the rev equal to the one web-services upload-response pins, so one copy links.
-rist-core-pure = { package = "rist-core", git = "https://github.com/wavey-ai/rist-rs.git", rev = "7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7" }
-rist-mio-pure = { package = "rist-mio", git = "https://github.com/wavey-ai/rist-rs.git", rev = "7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7", optional = true }
-rtmp-ingress = { git = "https://github.com/wavey-ai/rtmp-ingress.git", rev = "caf5e60c3d8925f3dbadf27f3dc010d549c13503" }
+rist-core-pure = { package = "rist-core", git = "https://github.com/wavey-ai/rist-rs.git", rev = "af79818ab4e8f56f8e94672347df026f71020d10" }
+rist-mio-pure = { package = "rist-mio", git = "https://github.com/wavey-ai/rist-rs.git", rev = "af79818ab4e8f56f8e94672347df026f71020d10", optional = true }
+rtmp-ingress = { git = "https://github.com/wavey-ai/rtmp-ingress.git", rev = "32b015f43c4839a181e2f1762fd5e015a531d62f" }
 rustls = { version = "0.23.40", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std"] }
 rustls-pemfile = "2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -80,8 +80,8 @@ webpki-roots = "1"
 # version playlists already locks.
 xxhash-rust = { version = "0.8.17", features = ["xxh3"] }
 # web-services pin (main). Both lines must name the same rev.
-av-upload-response = { git = "https://github.com/wavey-ai/web-services.git", rev = "e5198f50a4dc6e31c407ffc2825e1a242530f57f", default-features = false, features = ["rist-pure"] }
-av-web-service = { git = "https://github.com/wavey-ai/web-services.git", rev = "e5198f50a4dc6e31c407ffc2825e1a242530f57f" }
+av-upload-response = { git = "https://github.com/wavey-ai/web-services.git", rev = "af30130d2b2e7fec00edc4b71f638a41380f3fb9", default-features = false, features = ["rist-pure"] }
+av-web-service = { git = "https://github.com/wavey-ai/web-services.git", rev = "af30130d2b2e7fec00edc4b71f638a41380f3fb9" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 av-traits = { git = "https://github.com/wavey-ai/av-rs.git", rev = "fe1342454a6aad796066fd18268b2a06edec2d4d", optional = true }

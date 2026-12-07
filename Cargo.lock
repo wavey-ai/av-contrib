@@ -284,7 +284,7 @@ source = "git+https://github.com/wavey-ai/av-rs.git?rev=fe1342454a6aad796066fd18
 [[package]]
 name = "av-upload-response"
 version = "0.2.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=af30130d2b2e7fec00edc4b71f638a41380f3fb9#af30130d2b2e7fec00edc4b71f638a41380f3fb9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -363,7 +363,7 @@ dependencies = [
 [[package]]
 name = "av-web-service"
 version = "0.2.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=af30130d2b2e7fec00edc4b71f638a41380f3fb9#af30130d2b2e7fec00edc4b71f638a41380f3fb9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -416,7 +416,7 @@ dependencies = [
 [[package]]
 name = "av-web-service-core"
 version = "0.2.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=af30130d2b2e7fec00edc4b71f638a41380f3fb9#af30130d2b2e7fec00edc4b71f638a41380f3fb9"
 dependencies = [
  "bytes",
  "futures-core",
@@ -900,6 +900,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
 dependencies = [
  "cipher",
+]
+
+[[package]]
+name = "culpa"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ae0bfe9317b1cb4ff5a56d766ee4b157b3e1f47f11979253570e88d10fd1fd3"
+dependencies = [
+ "culpa-macros",
+]
+
+[[package]]
+name = "culpa-macros"
+version = "1.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1234e1717066d3c71dcf89b75e7b586299e41204d361db56ec51e6ded5014279"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2062,6 +2082,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
 
 [[package]]
+name = "lz-fear"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26a280471e5ff9dda51cf34863c338ffde7df78139210f9c819943b29cdb091d"
+dependencies = [
+ "bitflags 2.13.1",
+ "byteorder",
+ "culpa",
+ "thiserror 1.0.69",
+ "twox-hash",
+]
+
+[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2986,14 +3019,15 @@ dependencies = [
 
 [[package]]
 name = "rist-core"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/rist-rs.git?rev=7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7#7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7"
+version = "0.3.0"
+source = "git+https://github.com/wavey-ai/rist-rs.git?rev=af79818ab4e8f56f8e94672347df026f71020d10#af79818ab4e8f56f8e94672347df026f71020d10"
 dependencies = [
  "aes",
  "aes-gcm",
  "ctr",
  "getrandom 0.2.17",
  "hkdf",
+ "lz-fear",
  "num-bigint",
  "num-traits",
  "pbkdf2",
@@ -3005,8 +3039,8 @@ dependencies = [
 
 [[package]]
 name = "rist-mio"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/rist-rs.git?rev=7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7#7fb6a17d4aaeea1880ea4d64d06ef46de5297ee7"
+version = "0.3.0"
+source = "git+https://github.com/wavey-ai/rist-rs.git?rev=af79818ab4e8f56f8e94672347df026f71020d10#af79818ab4e8f56f8e94672347df026f71020d10"
 dependencies = [
  "libc",
  "mio",
@@ -3053,7 +3087,7 @@ dependencies = [
 [[package]]
 name = "rtmp-ingress"
 version = "0.2.0"
-source = "git+https://github.com/wavey-ai/rtmp-ingress.git?rev=caf5e60c3d8925f3dbadf27f3dc010d549c13503#caf5e60c3d8925f3dbadf27f3dc010d549c13503"
+source = "git+https://github.com/wavey-ai/rtmp-ingress.git?rev=32b015f43c4839a181e2f1762fd5e015a531d62f#32b015f43c4839a181e2f1762fd5e015a531d62f"
 dependencies = [
  "access-unit",
  "bytes",
@@ -3622,6 +3656,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "static_assertions"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
 name = "strength_reduce"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4143,6 +4183,16 @@ dependencies = [
  "rustls-pki-types",
  "sha1",
  "thiserror 2.0.19",
+]
+
+[[package]]
+name = "twox-hash"
+version = "1.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97fee6b57c6a41524a810daee9286c02d7752c4253064d0b05472833a438f675"
+dependencies = [
+ "cfg-if",
+ "static_assertions",
 ]
 
 [[package]]
