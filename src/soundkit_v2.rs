@@ -3,6 +3,7 @@
 //! Mesh and FEC stages carry these packets as opaque bytes. Codec-specific
 //! interpretation belongs only in a terminal decoder or packager.
 
+use crate::edge_auth_ingest::Aep1UdpPublishGrant;
 use bytes::Bytes;
 use frame_header::{EncodingFlag, Endianness, FrameHeaderV2};
 use music_audio_session::{
@@ -165,6 +166,7 @@ pub fn frame_soundkit_v2_packet(
 struct NormalizerReceiverState {
     receiver: MultichannelAudioReceiver,
     last_seen: Instant,
+    publish_session: Option<needletail_edge_auth::AuthorizedSession>,
 }
 
 pub struct SoundKitV2EpochNormalizer {
@@ -203,6 +205,15 @@ impl SoundKitV2EpochNormalizer {
         peer: SocketAddr,
         datagram: &[u8],
     ) -> Result<Option<Vec<Bytes>>, String> {
+        self.push_datagram_with_grant(peer, datagram, None)
+    }
+
+    pub fn push_datagram_with_grant(
+        &mut self,
+        peer: SocketAddr,
+        datagram: &[u8],
+        grant: Option<&Aep1UdpPublishGrant>,
+    ) -> Result<Option<Vec<Bytes>>, String> {
         let payload = self
             .transport
             .payload(datagram)
@@ -224,13 +235,20 @@ impl SoundKitV2EpochNormalizer {
                 }
             }
         }
+        let publish_session = grant.map(Aep1UdpPublishGrant::session);
         let state = self
             .receivers
             .entry(peer)
             .or_insert_with(|| NormalizerReceiverState {
                 receiver: MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default()),
                 last_seen: now,
+                publish_session,
             });
+        if state.publish_session != publish_session {
+            state.receiver =
+                MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default());
+            state.publish_session = publish_session;
+        }
         state.last_seen = now;
         let outcome = state
             .receiver
@@ -239,6 +257,11 @@ impl SoundKitV2EpochNormalizer {
         let Some(epoch) = outcome.completed_epoch else {
             return Ok(None);
         };
+        if let Some(grant) = grant {
+            for group in &epoch.groups {
+                grant.check_group(group)?;
+            }
+        }
         self.normalize_epoch(epoch).map(Some)
     }
 
@@ -296,6 +319,25 @@ impl SoundKitV2EpochNormalizer {
             .into_iter()
             .map(|datagram| datagram.payload)
             .collect())
+    }
+}
+
+pub(crate) fn soundkit_group_payload_kind(
+    group: &DecodedMultichannelAudioGroup,
+) -> Result<AudioPayloadKind, String> {
+    if group.payload_kind != AudioPayloadKind::SoundKitV2 {
+        return Ok(group.payload_kind);
+    }
+    let (encoding, _) = validate_soundkit_group(group, true)?;
+    terminal_payload_kind(encoding)
+}
+
+fn terminal_payload_kind(encoding: EncodingFlag) -> Result<AudioPayloadKind, String> {
+    match encoding {
+        EncodingFlag::Opus => Ok(AudioPayloadKind::Opus),
+        EncodingFlag::FLAC => Ok(AudioPayloadKind::Flac),
+        EncodingFlag::PCMSigned | EncodingFlag::PCMFloat => Ok(AudioPayloadKind::Pcm),
+        _ => Err("unsupported SoundKit v2 terminal encoding".to_string()),
     }
 }
 
@@ -372,12 +414,7 @@ pub fn terminalize_soundkit_group_with_opus(
     }
     let (payload_kind, sample_format, new_payload, opus_packets) = {
         let (encoding, stream) = validate_soundkit_group(&group, true)?;
-        let payload_kind = match encoding {
-            EncodingFlag::Opus => AudioPayloadKind::Opus,
-            EncodingFlag::FLAC => AudioPayloadKind::Flac,
-            EncodingFlag::PCMSigned | EncodingFlag::PCMFloat => AudioPayloadKind::Pcm,
-            _ => return Err("unsupported SoundKit v2 terminal encoding".to_string()),
-        };
+        let payload_kind = terminal_payload_kind(encoding)?;
         let sample_format = match (encoding, stream.packets[0].header.bits_per_sample()) {
             (EncodingFlag::PCMSigned, 16) => AudioSampleFormat::S16Le,
             (EncodingFlag::PCMSigned, 24) => AudioSampleFormat::S24Le,
@@ -612,6 +649,7 @@ mod tests {
             NormalizerReceiverState {
                 receiver: MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default()),
                 last_seen: stale,
+                publish_session: None,
             },
         );
         normalizer.receivers.insert(
@@ -619,6 +657,7 @@ mod tests {
             NormalizerReceiverState {
                 receiver: MultichannelAudioReceiver::new(MultichannelAudioSessionConfig::default()),
                 last_seen: now,
+                publish_session: None,
             },
         );
 
@@ -636,6 +675,7 @@ mod tests {
                         MultichannelAudioSessionConfig::default(),
                     ),
                     last_seen: now,
+                    publish_session: None,
                 },
             );
         }

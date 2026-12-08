@@ -47,7 +47,7 @@ use bytes::Bytes;
 use media_object::{MediaObject, ObjectKey, ObjectKind};
 
 use crate::part_timing::SourceAnchor;
-use playlists::compact_object::{self, CompactDecision, CompactHeader, CompactSender};
+use playlists::compact_object::{self, CompactHeader, CompactSenderCounts};
 use raptorq::{
     EncodingPacket, ObjectTransmissionInformation, PayloadId, SourceBlockEncoder,
     SourceBlockEncodingPlan,
@@ -67,6 +67,56 @@ const RELAY_DATAGRAM_OVERHEAD: usize = 140;
 /// RQD2 header and RaptorQ payload id.
 const FEC_DATAGRAM_OVERHEAD: usize = 36;
 
+/// Per-stream compact descriptor state without paying for full `MOBJ`
+/// serialization + SHA-256 verification on slim audio packets.
+#[derive(Debug)]
+struct FastCompactSender {
+    whole_every_us: u64,
+    streams: HashMap<String, (u32, u64)>,
+    counts: CompactSenderCounts,
+}
+
+impl FastCompactSender {
+    fn new(whole_every_us: u64) -> Self {
+        Self {
+            whole_every_us,
+            streams: HashMap::new(),
+            counts: CompactSenderCounts::default(),
+        }
+    }
+
+    const fn counts(&self) -> CompactSenderCounts {
+        self.counts
+    }
+
+    fn record_ineligible(&mut self) {
+        self.counts.ineligible += 1;
+    }
+
+    /// Check whether `(stream, descriptor_id)` is due for a whole object at
+    /// `now_us`. Returns `true` if a whole object should be sent (and records
+    /// the refresh timestamp), or `false` when a slim object can be sent.
+    fn check_due_and_update(&mut self, stream: &str, id: u32, now_us: u64) -> bool {
+        let due = match self.streams.get(stream) {
+            Some(&(sent_id, whole_at_us)) => {
+                sent_id != id || now_us.saturating_sub(whole_at_us) >= self.whole_every_us
+            }
+            None => true,
+        };
+        if due {
+            self.streams.insert(stream.to_owned(), (id, now_us));
+            self.counts.whole += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn record_slim(&mut self) {
+        self.counts.slim += 1;
+    }
+}
+
 /// Encodes canonical media objects into RelaySession symbols, source first.
 #[derive(Debug)]
 pub struct SourceFirstEncoder {
@@ -84,7 +134,7 @@ pub struct SourceFirstEncoder {
     /// `--relay-compact-audio`: one-datagram source-anchored audio parts go
     /// as RLC1 datagrams of a slim object (wave 7 item 3), whole the first
     /// time in each cell of `compact_cell_us`.
-    compact: Option<Mutex<CompactSender>>,
+    compact: Option<Mutex<FastCompactSender>>,
     /// The compact sender's cell on the source's timeline, in microseconds.
     compact_cell_us: u64,
     /// `--relay-repair-sizing measured` (4k-repair): a part of at least
@@ -221,7 +271,7 @@ impl SourceFirstEncoder {
     /// (RLS1).
     #[must_use]
     pub fn with_compact_audio(mut self, whole_every_us: Option<u64>) -> Self {
-        self.compact = whole_every_us.map(|every| Mutex::new(CompactSender::new(every)));
+        self.compact = whole_every_us.map(|every| Mutex::new(FastCompactSender::new(every)));
         self.compact_cell_us = whole_every_us.unwrap_or(1).max(1);
         self
     }
@@ -350,6 +400,22 @@ impl SourceFirstEncoder {
         measured_loss_ppm: Option<u32>,
     ) -> Result<SourcePart> {
         let priority = priority_for_object(object);
+        // Fast path: when compact RLC1 audio framing handles a source-anchored
+        // opaque audio object, emit the compact datagram directly without
+        // serializing the full `MOBJ` wire envelope (or running its SHA-256).
+        if let (Some(ids), MediaPriority::Audio) = (ids, priority) {
+            if let Some(part) = self.encode_compact(
+                object,
+                generation,
+                subscription_id,
+                deadline,
+                single_symbol_audio_repair,
+                measured_loss_ppm,
+                ids,
+            )? {
+                return Ok(part);
+            }
+        }
         // `encode` validates the object (its payload hash among the rest).
         let envelope = media_object::encode(object)?;
         if envelope.len() > self.limits.max_protected_object_bytes {
@@ -405,21 +471,6 @@ impl SourceFirstEncoder {
             actual: envelope.len(),
             maximum: u32::MAX as usize,
         })?;
-        if let (Some(ids), MediaPriority::Audio, 1) = (ids, priority, source_symbols) {
-            if let Some(part) = self.encode_compact(
-                object,
-                &envelope,
-                generation,
-                subscription_id,
-                deadline,
-                transfer_length,
-                symbol_size,
-                repair_symbols,
-                ids,
-            )? {
-                return Ok(part);
-            }
-        }
         let (block_id, first_sequence) = match ids {
             Some(ids) => (ids.block_id, ids.first_sequence),
             None => (
@@ -502,17 +553,18 @@ impl SourceFirstEncoder {
     /// gives it a slim object and its datagram fits; `None` sends it whole.
     /// Its block id and packet sequences are those of `ids`, as the whole
     /// object's would be.
+    ///
+    /// Runs before `media_object::encode` so compact audio packets never pay
+    /// for full `MOBJ` wire serialization, allocation, or redundant SHA-256.
     #[allow(clippy::too_many_arguments)]
     fn encode_compact(
         &self,
         object: &MediaObject,
-        envelope: &[u8],
         generation: TopologyGeneration,
         subscription_id: SubscriptionId,
         deadline: MediaDeadline,
-        transfer_length: u32,
-        symbol_size: u16,
-        repair_symbols: u32,
+        single_symbol_audio_repair: Option<u32>,
+        measured_loss_ppm: Option<u32>,
         ids: PartIds,
     ) -> Result<Option<SourcePart>> {
         let Some(sender) = self.compact.as_ref() else {
@@ -526,16 +578,10 @@ impl SourceFirstEncoder {
         {
             return Ok(None);
         }
-        // The compact sender's clock is the source's: a late fill has an
-        // earlier cell than the part sent before it and goes compact.
-        let slim = match sender.lock().unwrap_or_else(|e| e.into_inner()).decide(
-            object,
-            envelope,
-            ids.grid_us,
-        ) {
-            CompactDecision::Whole => return Ok(None),
-            CompactDecision::Slim(slim) => slim,
-        };
+        let max_compact = MAX_COMPACT_DATAGRAM.min(self.limits.max_datagram_bytes);
+        if object.payload().len() >= max_compact {
+            return Ok(None);
+        }
         let key = object.key();
         let (Some(tenant), Some(track)) = (
             compact_object::static_name(&compact_object::TENANT_CODES, key.tenant()),
@@ -547,7 +593,7 @@ impl SourceFirstEncoder {
         let PartIds {
             block_id,
             first_sequence,
-            ..
+            grid_us,
         } = ids;
         let header = CompactHeader {
             generation: generation.get(),
@@ -566,12 +612,76 @@ impl SourceFirstEncoder {
             packet_sequence: first_sequence,
             esi: 0,
         };
-        let Some(wire) = compact_object::encode_datagram(&header, &slim) else {
+        let Some(mut wire) = compact_object::encode_header(&header) else {
             return Ok(None);
         };
-        if wire.len() > MAX_COMPACT_DATAGRAM.min(self.limits.max_datagram_bytes) {
+        if wire.len() + object.payload().len() >= max_compact {
             return Ok(None);
         }
+        // Compute shape descriptor outside the sender mutex to minimize lock hold time.
+        let Some(descriptor_id) = compact_object::descriptor_id(object) else {
+            sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_ineligible();
+            return Ok(None);
+        };
+        // The compact sender's clock is the source's: a late fill has an
+        // earlier cell than the part sent before it and goes compact.
+        {
+            let mut guard = sender.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.check_due_and_update(key.stream(), descriptor_id, grid_us) {
+                return Ok(None);
+            }
+        }
+        let Some(slim) = compact_object::encode_slim(descriptor_id, object) else {
+            sender
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_ineligible();
+            return Ok(None);
+        };
+        if wire.len() + slim.len() > max_compact
+            || slim.len() > self.limits.max_protected_object_bytes
+        {
+            return Ok(None);
+        }
+        let decided = self.controller.decide(slim.len(), MediaPriority::Audio);
+        let symbol_size = symbol_size_for_key(key, decided.config.symbol_size, self.limits)?;
+        if slim.len() > usize::from(symbol_size) {
+            return Ok(None);
+        }
+        let repair_symbols = match (single_symbol_audio_repair, self.measured_repair, measured_loss_ppm) {
+            (Some(repair), _, _) => repair,
+            (_, Some(measured), Some(loss_ppm)) if 1 >= measured.min_symbols => {
+                measured_repair_symbols(
+                    1,
+                    loss_ppm,
+                    measured.floor_permille,
+                    measured.cap_percent,
+                )
+                .min(self.limits.max_extra_repair_symbols)
+            }
+            _ => self.controller.repair_symbols_for(1, MediaPriority::Audio),
+        };
+        if repair_symbols > self.limits.max_extra_repair_symbols {
+            return Err(Error::LimitExceeded {
+                field: "initial_repair_symbols",
+                actual: repair_symbols as usize,
+                maximum: self.limits.max_extra_repair_symbols as usize,
+            });
+        }
+        let transfer_length = u32::try_from(slim.len()).map_err(|_| Error::LimitExceeded {
+            field: "protected_object",
+            actual: slim.len(),
+            maximum: u32::MAX as usize,
+        })?;
+        wire.extend_from_slice(&slim);
+        let wire = Bytes::from(wire);
+        sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_slim();
         let block = RaptorQBlockProfile::new(block_id, transfer_length, 1, symbol_size)
             .map_err(Error::from)?;
         let symbol_header = SymbolHeader {
@@ -597,11 +707,11 @@ impl SourceFirstEncoder {
                 initial_repair_symbols: repair_symbols,
                 next_packet_sequence: first_sequence.wrapping_add(1 + repair_symbols),
             },
-            source: vec![Bytes::from(wire.clone())],
+            source: vec![wire.clone()],
             repair_symbols,
             first_repair_sequence: first_sequence.wrapping_add(1),
-            envelope: Bytes::copy_from_slice(envelope),
-            envelope_alloc: envelope.len(),
+            envelope: Bytes::new(),
+            envelope_alloc: 0,
             header: symbol_header,
             plans: Arc::clone(&self.plans),
             compact: Some(CompactCopies { wire }),
@@ -624,7 +734,7 @@ const fn kind_tag(kind: MediaObjectKind) -> u8 {
 /// A compact part's source datagram, from which its copies are made.
 #[derive(Debug)]
 struct CompactCopies {
-    wire: Vec<u8>,
+    wire: Bytes,
 }
 
 impl CompactCopies {
@@ -1477,6 +1587,35 @@ mod tests {
         assert!(whole.compact_counts().is_none());
         let (object, anchor) = anchored_part(5, 48);
         assert!(!datagrams(&whole, &object, &anchor, 0).0);
+
+        // Compact RLC1 parts skip MOBJ envelope serialization completely.
+        let (object_whole, anchor_whole) = anchored_part(2_000, 48);
+        let (object_slim, anchor_slim) = anchored_part(2_001, 48);
+        let fast_enc = compact_encoder();
+        let whole_part = fast_enc
+            .encode_sources_with(
+                &object_whole,
+                generation,
+                subscription,
+                deadline,
+                Some(1),
+                Some(fast_enc.part_ids(&anchor_whole)),
+            )
+            .unwrap();
+        assert!(!whole_part.is_compact());
+        assert!(!whole_part.envelope().is_empty());
+        let slim_part = fast_enc
+            .encode_sources_with(
+                &object_slim,
+                generation,
+                subscription,
+                deadline,
+                Some(1),
+                Some(fast_enc.part_ids(&anchor_slim)),
+            )
+            .unwrap();
+        assert!(slim_part.is_compact());
+        assert!(slim_part.envelope().is_empty());
     }
 
     /// A source-anchored part's block id and packet sequences are its part

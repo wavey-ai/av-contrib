@@ -9,10 +9,13 @@
 //!   `is_session_alive` (~15 ns) so 1-second control-plane revocations and
 //!   epoch bumps take effect immediately mid-stream.
 
+use crate::audio_epoch_hls::rendition_stream_id;
+use crate::soundkit_v2::soundkit_group_payload_kind;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use dashmap::DashMap;
 use http::StatusCode;
+use music_audio_session::DecodedMultichannelAudioGroup;
 use needletail_edge_auth::{
     extract_ticket_from_http, AuthError, AuthorizedSession, EdgeAuthGate, FLAG_WILDCARD_STREAM,
     PERM_PUBLISH, TICKET_BYTES,
@@ -35,6 +38,50 @@ pub const NTA1_AUTH_OK: &[u8; 6] = b"NTA1OK";
 
 /// Instant negative acknowledgement reply sent to a UDP publisher after a rejected `NTA1` handshake.
 pub const NTA1_AUTH_NO: &[u8; 6] = b"NTA1NO";
+
+/// The ingress grant active when this publisher's AEP1 datagram arrived.
+/// Repair symbols carry no independent stream ID. Enforce the grant against
+/// fully recovered media before it can reach a rendition or the mesh lane.
+#[derive(Clone)]
+pub struct Aep1UdpPublishGrant {
+    gate: EdgeAuthGate,
+    session: AuthorizedSession,
+    base_stream_id: u64,
+}
+
+impl std::fmt::Debug for Aep1UdpPublishGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Aep1UdpPublishGrant")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Aep1UdpPublishGrant {
+    pub fn new(gate: EdgeAuthGate, session: AuthorizedSession, base_stream_id: u64) -> Self {
+        Self {
+            gate,
+            session,
+            base_stream_id,
+        }
+    }
+
+    pub(crate) fn session(&self) -> AuthorizedSession {
+        self.session
+    }
+
+    pub(crate) fn check_group(&self, group: &DecodedMultichannelAudioGroup) -> Result<(), String> {
+        if self.session.perms & PERM_PUBLISH == 0 {
+            return Err(AuthError::MissingPermission.to_string());
+        }
+        let payload_kind = soundkit_group_payload_kind(group)?;
+        let stream_id = rendition_stream_id(self.base_stream_id, group.group_id, payload_kind)?;
+        if self.session.flags & FLAG_WILDCARD_STREAM == 0 && self.session.stream_id != stream_id {
+            return Err(AuthError::StreamMismatch.to_string());
+        }
+        check_session_alive_for_stream(&self.gate, &self.session, stream_id, unix_now_sec())
+            .map_err(|error| error.to_string())
+    }
+}
 
 /// Current Unix wall-clock timestamp in whole seconds.
 #[inline]

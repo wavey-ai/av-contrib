@@ -218,21 +218,46 @@ impl SourceAnchor {
         u128::from(samples) * per_second / u128::from(self.sample_rate)
     }
 
+    /// Maximum session-relative `media_time(last_pts_samples)` (1 year in ns)
+    /// before treating `pts_samples` as an absolute/Unix-epoch sample clock
+    /// instead of a session-relative sample offset.
+    const MAX_SESSION_RELATIVE_PTS_NS: u128 = 365 * 86_400 * 1_000_000_000;
+
+    fn effective_source_time_ns_u128(&self) -> u128 {
+        let session = u128::from(self.session_id_ns);
+        let last_ns = self.media_time(self.last_pts_samples, 1_000_000_000);
+        if last_ns <= Self::MAX_SESSION_RELATIVE_PTS_NS {
+            return session + last_ns;
+        }
+        // When an AEP1 sender stamps absolute Unix-epoch `pts_samples` rather
+        // than zero-based session offsets, `session_id_ns + media_time(last_pts)`
+        // would jump to ~2x Unix epoch (e.g. year 2083). Preserve saturation if
+        // `session_id_ns` itself is beyond `i64::MAX`; otherwise use the Unix
+        // sample time directly when it matches `session_id_ns`'s era, or rebase
+        // onto `first_pts_samples`.
+        if session <= i64::MAX as u128 {
+            if last_ns.abs_diff(session) <= Self::MAX_SESSION_RELATIVE_PTS_NS {
+                return last_ns;
+            }
+            let relative = self.last_pts_samples.saturating_sub(self.first_pts_samples);
+            return session + self.media_time(relative, 1_000_000_000);
+        }
+        session + last_ns
+    }
+
     /// The part's time on the source's clock, in Unix nanoseconds: the
     /// instant its last epoch is due to leave the source,
-    /// `session_id + last_pts / rate`.
+    /// `session_id + last_pts / rate` (or rebased when `pts_samples` is
+    /// already Unix-epoch anchored).
     pub fn source_time_ns(&self) -> i64 {
-        let ns =
-            u128::from(self.session_id_ns) + self.media_time(self.last_pts_samples, 1_000_000_000);
+        let ns = self.effective_source_time_ns_u128();
         i64::try_from(ns).unwrap_or(i64::MAX)
     }
 
     /// The part's deadline, `budget_ms` after its source time: a point on
     /// the stream's own timeline, not on any host's clock.
     pub fn deadline_ns(&self, budget_ms: u64) -> i64 {
-        let ns = u128::from(self.session_id_ns)
-            + self.media_time(self.last_pts_samples, 1_000_000_000)
-            + u128::from(budget_ms) * 1_000_000;
+        let ns = self.effective_source_time_ns_u128() + u128::from(budget_ms) * 1_000_000;
         i64::try_from(ns).unwrap_or(i64::MAX)
     }
 
@@ -539,6 +564,51 @@ mod tests {
         };
         assert_eq!(part.source_time_ns(), session as i64);
         assert_eq!(part.grid_us(100_000), 0);
+    }
+
+    #[test]
+    fn unix_epoch_pts_samples_never_double_add_unix_epoch() {
+        // Dec 2026 session start (Unix ns) with an AEP1 sender stamping
+        // Unix-epoch pts_samples instead of 0-based session offsets.
+        let session_sec = 1_796_587_200_u64;
+        let session_ns = session_sec * 1_000_000_000;
+        let unix_pts_samples = session_sec * 48_000;
+
+        let part0 = SourceAnchor {
+            session_id_ns: session_ns,
+            first_pts_samples: unix_pts_samples,
+            last_pts_samples: unix_pts_samples + 4 * 48,
+            part_samples: 240,
+            sample_rate: 48_000,
+        };
+        // Must stay in Dec 2026 (+4 ms), NOT year 2083 (2 * Unix epoch).
+        assert_eq!(part0.source_time_ns(), (session_ns + 4_000_000) as i64);
+        assert_eq!(
+            part0.deadline_ns(1_000),
+            (session_ns + 4_000_000 + 1_000_000_000) as i64
+        );
+
+        // Next part advances monotonically on the Unix clock.
+        let part1 = SourceAnchor {
+            session_id_ns: session_ns,
+            first_pts_samples: unix_pts_samples + 240,
+            last_pts_samples: unix_pts_samples + 240 + 4 * 48,
+            part_samples: 240,
+            sample_rate: 48_000,
+        };
+        assert_eq!(part1.source_time_ns(), (session_ns + 9_000_000) as i64);
+
+        // Huge non-Unix pts_samples (>1 yr and outside +/-1 yr of session_id_ns)
+        // rebases onto first_pts_samples instead of jumping centuries ahead.
+        let arbitrary_huge_pts = 500_000_000_000_000_u64;
+        let rebased = SourceAnchor {
+            session_id_ns: session_ns,
+            first_pts_samples: arbitrary_huge_pts,
+            last_pts_samples: arbitrary_huge_pts + 4 * 48,
+            part_samples: 240,
+            sample_rate: 48_000,
+        };
+        assert_eq!(rebased.source_time_ns(), (session_ns + 4_000_000) as i64);
     }
 
     #[test]

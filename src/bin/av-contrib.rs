@@ -11,7 +11,7 @@ use av_contrib::edge_auth_ingest::EdgeAuthSrtAuthorizer;
 use av_contrib::edge_auth_ingest::{
     auth_error_http_status, authorize_ingest_ticket, check_session_alive_for_stream,
     parse_edge_auth_key_arg, parse_stream_and_ticket, unix_now_sec, Aep1UdpAuthTable,
-    EdgeAuthRistAuthorizer, NTA1_AUTH_MAGIC, NTA1_AUTH_NO, NTA1_AUTH_OK,
+    Aep1UdpPublishGrant, EdgeAuthRistAuthorizer, NTA1_AUTH_MAGIC, NTA1_AUTH_NO, NTA1_AUTH_OK,
 };
 use av_contrib::fmp4_bridge::{
     AccessUnitSink, Fmp4PartPublisher, Fmp4Segmenter, MpegTsContinuityIssue, MpegTsPayloadDrop,
@@ -4222,11 +4222,22 @@ impl RelaySessionPublisher {
             counters.part_form(stream_id, encoded.is_compact());
             if anchored.is_some() {
                 // The window digests that two contributors compare (A 2.6).
+                // Compact RLC1 parts skip MOBJ envelope serialization; hash the
+                // deterministic wire bytes instead.
+                let digest_bytes = if encoded.envelope().is_empty() {
+                    encoded
+                        .source_wires()
+                        .first()
+                        .map(Bytes::as_ref)
+                        .unwrap_or_else(|| object.payload())
+                } else {
+                    encoded.envelope()
+                };
                 counters.part_window(
                     stream_id,
                     object.key().epoch(),
                     number,
-                    xxh3_64(encoded.envelope()),
+                    xxh3_64(digest_bytes),
                 );
             }
         }
@@ -5651,6 +5662,7 @@ impl MeshForwarder {
 struct QueuedAudioEpochIngressDatagram {
     peer: SocketAddr,
     bytes: Bytes,
+    udp_publish_grant: Option<Aep1UdpPublishGrant>,
     enqueued_at: Instant,
 }
 
@@ -5659,6 +5671,7 @@ fn handoff_audio_epoch_hls_datagram(
     peer: SocketAddr,
     bytes: Bytes,
     received_unix_us: u64,
+    udp_publish_grant: Option<Aep1UdpPublishGrant>,
 ) {
     let Some(tx) = tx else {
         return;
@@ -5682,6 +5695,7 @@ fn handoff_audio_epoch_hls_datagram(
     if let Err(error) = tx.try_send(AudioEpochHlsDatagram {
         peer,
         bytes,
+        udp_publish_grant,
         received_unix_us,
     }) {
         let depth = tx.max_capacity().saturating_sub(tx.capacity()) as u64;
@@ -5709,6 +5723,7 @@ fn handoff_audio_epoch_mesh_datagram(
     tx: Option<&mpsc::Sender<QueuedAudioEpochIngressDatagram>>,
     peer: SocketAddr,
     bytes: Bytes,
+    udp_publish_grant: Option<Aep1UdpPublishGrant>,
 ) {
     let Some(tx) = tx else {
         return;
@@ -5732,6 +5747,7 @@ fn handoff_audio_epoch_mesh_datagram(
     if let Err(error) = tx.try_send(QueuedAudioEpochIngressDatagram {
         peer,
         bytes,
+        udp_publish_grant,
         enqueued_at: Instant::now(),
     }) {
         let depth = tx.max_capacity().saturating_sub(tx.capacity()) as u64;
@@ -5763,6 +5779,7 @@ fn handoff_canonical_audio_epoch_datagram(
     match tx.try_send(QueuedAudioEpochIngressDatagram {
         peer,
         bytes,
+        udp_publish_grant: None,
         enqueued_at: Instant::now(),
     }) {
         Ok(()) => {
@@ -5802,7 +5819,11 @@ async fn run_audio_epoch_soundkit_normalizer(
                 Some(depth.saturating_sub(1))
             })
             .ok();
-        match normalizer.push_datagram(datagram.peer, &datagram.bytes) {
+        match normalizer.push_datagram_with_grant(
+            datagram.peer,
+            &datagram.bytes,
+            datagram.udp_publish_grant.as_ref(),
+        ) {
             Ok(Some(datagrams)) => {
                 AUDIO_EPOCH_NORMALIZED_EPOCHS.fetch_add(1, Ordering::Relaxed);
                 for bytes in datagrams {
@@ -5822,7 +5843,11 @@ async fn run_audio_epoch_soundkit_normalizer(
                 Some(depth.saturating_sub(1))
             })
             .ok();
-        if let Ok(Some(datagrams)) = normalizer.push_datagram(datagram.peer, &datagram.bytes) {
+        if let Ok(Some(datagrams)) = normalizer.push_datagram_with_grant(
+            datagram.peer,
+            &datagram.bytes,
+            datagram.udp_publish_grant.as_ref(),
+        ) {
             AUDIO_EPOCH_NORMALIZED_EPOCHS.fetch_add(1, Ordering::Relaxed);
             for bytes in datagrams {
                 let _ = handoff_canonical_audio_epoch_datagram(&output, datagram.peer, bytes);
@@ -5964,6 +5989,216 @@ fn retire_idle_daw_media_decoders(
     });
 }
 
+/// Maximum number of UDP datagrams drained per `async_io(READABLE)` wakeup
+/// before yielding back to `tokio::select!` so high-PPS 1ms audio streams do
+/// not run `select!` once per 182-byte packet (`[P0-11]`).
+const DAW_MEDIA_UDP_DRAIN_BATCH: usize = 64;
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_daw_media_datagram(
+    socket: &UdpSocket,
+    forwarder: &Arc<MeshForwarder>,
+    audio_epoch_hls_tx: Option<&mpsc::Sender<AudioEpochHlsDatagram>>,
+    audio_epoch_mesh_tx: Option<&mpsc::Sender<QueuedAudioEpochIngressDatagram>>,
+    edge_auth: Option<&(EdgeAuthGate, Arc<Aep1UdpAuthTable>, u64)>,
+    decoders: &mut HashMap<SocketAddr, DawMediaDecoderState>,
+    reads: &mut ReceiveTiming,
+    datagram: &[u8],
+    peer: SocketAddr,
+    kernel_us: Option<u64>,
+) {
+    let received_unix_us = reads.datagram(kernel_us, hop_journal::now_unix_us());
+    if datagram.is_empty() {
+        return;
+    }
+
+    // 60-byte fast-MAC authentication registration datagram:
+    // `b"NTA1" || raw_56_byte_ticket`.
+    if datagram.starts_with(NTA1_AUTH_MAGIC) {
+        if let Some((gate, auth_table, _)) = edge_auth {
+            match auth_table.register_datagram(peer, datagram, gate, unix_now_sec()) {
+                Ok(session) => {
+                    debug!(
+                        peer = %peer,
+                        tenant_id = session.tenant_id,
+                        stream_id = session.stream_id,
+                        session_id = session.session_id,
+                        "DAW/AEP1 UDP publisher authenticated via NTA1"
+                    );
+                    if let Err(err) = socket.send_to(NTA1_AUTH_OK, peer).await {
+                        debug!(peer = %peer, error = %err, "failed to send NTA1OK reply");
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        peer = %peer,
+                        error = %err,
+                        "DAW/AEP1 UDP publisher NTA1 authentication rejected"
+                    );
+                    if let Err(send_err) = socket.send_to(NTA1_AUTH_NO, peer).await {
+                        debug!(peer = %peer, error = %send_err, "failed to send NTA1NO reply");
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // A Nexus pointed directly at its contributor can retain the
+    // legacy relay registration loop while publishing AEP1. The
+    // contributor is an ingest endpoint, not a viewer relay: drop
+    // those control messages without acknowledging or fanning out.
+    if datagram.starts_with(DAW_CONTROL_MAGIC) {
+        trace!(peer = %peer, "ignored DAW relay control at contributor ingress");
+        return;
+    }
+
+    if is_audio_transport_datagram(datagram) {
+        let udp_publish_grant = if let Some((gate, auth_table, daw_base_stream_id)) = edge_auth {
+            let auth_result =
+                if let Some(target_stream_id) =
+                    aep1_datagram_target_stream_id(datagram, *daw_base_stream_id)
+                {
+                    auth_table.check_peer(&peer, target_stream_id, gate, unix_now_sec())
+                } else {
+                    // Repair symbols and codec-neutral SoundKit v2 need a fully
+                    // recovered group to determine their rendition. Retain the
+                    // publisher's grant for that exact check after recovery.
+                    auth_table.check_peer_alive(&peer, gate, unix_now_sec())
+                };
+            match auth_result {
+                Ok(session) => Some(Aep1UdpPublishGrant::new(
+                    gate.clone(),
+                    session,
+                    *daw_base_stream_id,
+                )),
+                Err(err) => {
+                    trace!(
+                        peer = %peer,
+                        stream_id = *daw_base_stream_id,
+                        error = %err,
+                        "dropped unauthorized or revoked AEP1 datagram"
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        match (audio_epoch_hls_tx, audio_epoch_mesh_tx) {
+            (Some(hls_tx), Some(mesh_tx)) => {
+                let bytes = Bytes::copy_from_slice(datagram);
+                handoff_audio_epoch_hls_datagram(
+                    Some(hls_tx),
+                    peer,
+                    bytes.clone(),
+                    received_unix_us,
+                    udp_publish_grant.clone(),
+                );
+                handoff_audio_epoch_mesh_datagram(Some(mesh_tx), peer, bytes, udp_publish_grant);
+            }
+            (Some(hls_tx), None) => {
+                handoff_audio_epoch_hls_datagram(
+                    Some(hls_tx),
+                    peer,
+                    Bytes::copy_from_slice(datagram),
+                    received_unix_us,
+                    udp_publish_grant,
+                );
+            }
+            (None, Some(mesh_tx)) => {
+                handoff_audio_epoch_mesh_datagram(
+                    Some(mesh_tx),
+                    peer,
+                    Bytes::copy_from_slice(datagram),
+                    udp_publish_grant,
+                );
+            }
+            (None, None) => {}
+        }
+        return;
+    }
+
+    if let Some((gate, auth_table, _)) = edge_auth {
+        if let Err(err) = auth_table.check_peer_alive(&peer, gate, unix_now_sec()) {
+            trace!(
+                peer = %peer,
+                error = %err,
+                "dropped unauthorized or revoked DAW media-FEC datagram"
+            );
+            return;
+        }
+    }
+
+    let now = Instant::now();
+    if !decoders.contains_key(&peer) && decoders.len() >= MAX_DAW_MEDIA_DECODERS {
+        retire_idle_daw_media_decoders(decoders, now);
+        if decoders.len() >= MAX_DAW_MEDIA_DECODERS {
+            if let Some(oldest_peer) = decoders
+                .iter()
+                .min_by_key(|(_, state)| state.last_seen)
+                .map(|(addr, _)| *addr)
+            {
+                decoders.remove(&oldest_peer);
+            }
+        }
+    }
+    let decoded = {
+        let state = decoders.entry(peer).or_insert_with(|| DawMediaDecoderState {
+            decoder: MediaFecDecoder::default(),
+            last_seen: now,
+        });
+        state.last_seen = now;
+        state.decoder.push_datagram(datagram)
+    };
+    match decoded {
+        Ok(Some(frame)) => {
+            let stream_id = frame.metadata.stream_id;
+            if let Some((gate, auth_table, _)) = edge_auth {
+                if let Err(err) = auth_table.check_peer(&peer, stream_id, gate, unix_now_sec()) {
+                    warn!(
+                        peer = %peer,
+                        stream_id,
+                        error = %err,
+                        "dropped decoded DAW media-FEC frame for unauthorized or revoked stream"
+                    );
+                    return;
+                }
+            }
+            let sequence = frame.metadata.sequence;
+            let payload_bytes = frame.payload.len();
+            if let Err(error) = forwarder
+                .forward_media_access_unit(frame.metadata, &frame.payload, None)
+                .await
+            {
+                warn!(
+                    peer = %peer,
+                    stream_id,
+                    sequence,
+                    error = %error,
+                    "failed to forward decoded DAW media access unit to mesh"
+                );
+            } else {
+                trace!(
+                    peer = %peer,
+                    stream_id,
+                    sequence,
+                    payload_bytes,
+                    "forwarded decoded DAW media access unit to mesh"
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            warn!(
+                peer = %peer,
+                error = %error,
+                "failed to decode DAW media-FEC datagram"
+            );
+        }
+    }
+}
+
 async fn run_daw_media_udp_ingest(
     socket: UdpSocket,
     forwarder: Arc<MeshForwarder>,
@@ -6003,190 +6238,32 @@ async fn run_daw_media_udp_ingest(
             received = socket.async_io(tokio::io::Interest::READABLE, || {
                 source_timing::recv_stamped(&socket, &mut buf)
             }) => {
-                let (len, peer, kernel_us) = received?;
-                let received_unix_us = reads.datagram(kernel_us, hop_journal::now_unix_us());
-                if len == 0 {
-                    continue;
-                }
-                let datagram = &buf[..len];
-
-                // 60-byte fast-MAC authentication registration datagram:
-                // `b"NTA1" || raw_56_byte_ticket`.
-                if datagram.starts_with(NTA1_AUTH_MAGIC) {
-                    if let Some((ref gate, ref auth_table, _)) = edge_auth {
-                        match auth_table.register_datagram(peer, datagram, gate, unix_now_sec()) {
-                            Ok(session) => {
-                                debug!(
-                                    peer = %peer,
-                                    tenant_id = session.tenant_id,
-                                    stream_id = session.stream_id,
-                                    session_id = session.session_id,
-                                    "DAW/AEP1 UDP publisher authenticated via NTA1"
-                                );
-                                if let Err(err) = socket.send_to(NTA1_AUTH_OK, peer).await {
-                                    debug!(peer = %peer, error = %err, "failed to send NTA1OK reply");
-                                }
-                            }
-                            Err(err) => {
-                                warn!(
-                                    peer = %peer,
-                                    error = %err,
-                                    "DAW/AEP1 UDP publisher NTA1 authentication rejected"
-                                );
-                                if let Err(send_err) = socket.send_to(NTA1_AUTH_NO, peer).await {
-                                    debug!(peer = %peer, error = %send_err, "failed to send NTA1NO reply");
-                                }
-                            }
-                        }
+                let mut current = Some(received?);
+                let mut drained = 0usize;
+                while let Some((len, peer, kernel_us)) = current.take() {
+                    drained += 1;
+                    handle_daw_media_datagram(
+                        &socket,
+                        &forwarder,
+                        audio_epoch_hls_tx.as_ref(),
+                        audio_epoch_mesh_tx.as_ref(),
+                        edge_auth.as_ref(),
+                        &mut decoders,
+                        &mut reads,
+                        &buf[..len],
+                        peer,
+                        kernel_us,
+                    )
+                    .await;
+                    if drained >= DAW_MEDIA_UDP_DRAIN_BATCH {
+                        break;
                     }
-                    continue;
-                }
-
-                // A Nexus pointed directly at its contributor can retain the
-                // legacy relay registration loop while publishing AEP1. The
-                // contributor is an ingest endpoint, not a viewer relay: drop
-                // those control messages without acknowledging or fanning out.
-                if datagram.starts_with(DAW_CONTROL_MAGIC) {
-                    trace!(peer = %peer, "ignored DAW relay control at contributor ingress");
-                    continue;
-                }
-
-                if is_audio_transport_datagram(datagram) {
-                    if let Some((ref gate, ref auth_table, daw_base_stream_id)) = edge_auth {
-                        let auth_result =
-                            if let Some(target_stream_id) =
-                                aep1_datagram_target_stream_id(datagram, daw_base_stream_id)
-                            {
-                                auth_table.check_peer(
-                                    &peer,
-                                    target_stream_id,
-                                    gate,
-                                    unix_now_sec(),
-                                )
-                            } else {
-                                // Repair symbols or non-MAE1 AEP1 control frames: verify peer holds a
-                                // live, unrevoked PERM_PUBLISH session in the auth table.
-                                auth_table.check_peer_alive(&peer, gate, unix_now_sec())
-                            };
-                        if let Err(err) = auth_result {
-                            trace!(
-                                peer = %peer,
-                                stream_id = daw_base_stream_id,
-                                error = %err,
-                                "dropped unauthorized or revoked AEP1 datagram"
-                            );
-                            continue;
-                        }
-                    }
-                    match (audio_epoch_hls_tx.as_ref(), audio_epoch_mesh_tx.as_ref()) {
-                        (Some(hls_tx), Some(mesh_tx)) => {
-                            let bytes = Bytes::copy_from_slice(datagram);
-                            handoff_audio_epoch_hls_datagram(
-                                Some(hls_tx),
-                                peer,
-                                bytes.clone(),
-                                received_unix_us,
-                            );
-                            handoff_audio_epoch_mesh_datagram(Some(mesh_tx), peer, bytes);
-                        }
-                        (Some(hls_tx), None) => {
-                            handoff_audio_epoch_hls_datagram(
-                                Some(hls_tx),
-                                peer,
-                                Bytes::copy_from_slice(datagram),
-                                received_unix_us,
-                            );
-                        }
-                        (None, Some(mesh_tx)) => {
-                            handoff_audio_epoch_mesh_datagram(
-                                Some(mesh_tx),
-                                peer,
-                                Bytes::copy_from_slice(datagram),
-                            );
-                        }
-                        (None, None) => {}
-                    }
-                    continue;
-                }
-
-                if let Some((ref gate, ref auth_table, _)) = edge_auth {
-                    if let Err(err) = auth_table.check_peer_alive(&peer, gate, unix_now_sec()) {
-                        trace!(
-                            peer = %peer,
-                            error = %err,
-                            "dropped unauthorized or revoked DAW media-FEC datagram"
-                        );
-                        continue;
-                    }
-                }
-
-                let now = Instant::now();
-                if !decoders.contains_key(&peer) && decoders.len() >= MAX_DAW_MEDIA_DECODERS {
-                    retire_idle_daw_media_decoders(&mut decoders, now);
-                    if decoders.len() >= MAX_DAW_MEDIA_DECODERS {
-                        if let Some(oldest_peer) = decoders
-                            .iter()
-                            .min_by_key(|(_, state)| state.last_seen)
-                            .map(|(addr, _)| *addr)
-                        {
-                            decoders.remove(&oldest_peer);
-                        }
-                    }
-                }
-                let decoded = {
-                    let state = decoders.entry(peer).or_insert_with(|| DawMediaDecoderState {
-                        decoder: MediaFecDecoder::default(),
-                        last_seen: now,
-                    });
-                    state.last_seen = now;
-                    state.decoder.push_datagram(datagram)
-                };
-                match decoded {
-                    Ok(Some(frame)) => {
-                        let stream_id = frame.metadata.stream_id;
-                        if let Some((ref gate, ref auth_table, _)) = edge_auth {
-                            if let Err(err) =
-                                auth_table.check_peer(&peer, stream_id, gate, unix_now_sec())
-                            {
-                                warn!(
-                                    peer = %peer,
-                                    stream_id,
-                                    error = %err,
-                                    "dropped decoded DAW media-FEC frame for unauthorized or revoked stream"
-                                );
-                                continue;
-                            }
-                        }
-                        let sequence = frame.metadata.sequence;
-                        let payload_bytes = frame.payload.len();
-                        if let Err(error) = forwarder
-                            .forward_media_access_unit(frame.metadata, &frame.payload, None)
-                            .await
-                        {
-                            warn!(
-                                peer = %peer,
-                                stream_id,
-                                sequence,
-                                error = %error,
-                                "failed to forward decoded DAW media access unit to mesh"
-                            );
-                        } else {
-                            trace!(
-                                peer = %peer,
-                                stream_id,
-                                sequence,
-                                payload_bytes,
-                                "forwarded decoded DAW media access unit to mesh"
-                            );
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        warn!(
-                            peer = %peer,
-                            error = %error,
-                            "failed to decode DAW media-FEC datagram"
-                        );
+                    match socket.try_io(tokio::io::Interest::READABLE, || {
+                        source_timing::recv_stamped(&socket, &mut buf)
+                    }) {
+                        Ok(next) => current = Some(next),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) => return Err(err.into()),
                     }
                 }
             }
@@ -6232,9 +6309,33 @@ fn configure_udp_send_buffer(socket: &UdpSocket, label: &str, target: SocketAddr
 }
 
 async fn bind_daw_media_udp_socket(bind: SocketAddr) -> Result<UdpSocket> {
-    let socket = UdpSocket::bind(bind)
-        .await
-        .with_context(|| format!("failed to bind DAW media UDP relay on {bind}"))?;
+    bind_daw_media_udp_socket_with_reuse_port(bind, false).await
+}
+
+/// Bind a DAW media UDP ingest socket, optionally enabling `SO_REUSEPORT` so
+/// multi-socket fan-in can shard high-PPS AEP1 traffic across cores (`[P0-11]`).
+async fn bind_daw_media_udp_socket_with_reuse_port(
+    bind: SocketAddr,
+    reuse_port: bool,
+) -> Result<UdpSocket> {
+    let socket = if reuse_port {
+        let std_sock = class_lanes::bind_class_socket(
+            bind,
+            None,
+            class_lanes::ClassSocketOptions {
+                reuse_port: true,
+                priority: None,
+                max_pacing_rate_bytes_per_second: None,
+            },
+        )
+        .with_context(|| format!("failed to bind SO_REUSEPORT DAW media UDP relay on {bind}"))?;
+        UdpSocket::from_std(std_sock)
+            .with_context(|| format!("failed to register DAW media UDP relay on {bind}"))?
+    } else {
+        UdpSocket::bind(bind)
+            .await
+            .with_context(|| format!("failed to bind DAW media UDP relay on {bind}"))?
+    };
     let socket_ref = SockRef::from(&socket);
     record_daw_media_udp_socket_inode(&socket);
     socket_ref
@@ -6255,6 +6356,7 @@ async fn bind_daw_media_udp_socket(bind: SocketAddr) -> Result<UdpSocket> {
             bind = %bind,
             requested_bytes = DAW_MEDIA_RECEIVE_BUFFER_BYTES,
             receive_buffer_bytes,
+            reuse_port,
             "configured DAW media UDP receive buffer"
         );
     }
@@ -7368,8 +7470,9 @@ impl Drop for AudioHotRuntime {
     }
 }
 
-/// Audio hot threads: --audio-hot-workers, or with 0 one per configured
-/// DAW HLS format, as many as the CPUs from --audio-hot-cpu on hold.
+/// Audio hot threads: `--audio-hot-workers`, or with `0` scale across the
+/// available CPUs from `--audio-hot-cpu` onward (`cpus.saturating_sub(first_cpu).max(1)`)
+/// instead of capping at the number of configured formats (`[P0-11]`).
 fn audio_hot_thread_count(args: &Args) -> usize {
     if args.audio_hot_workers > 0 {
         return args.audio_hot_workers;
@@ -12973,8 +13076,9 @@ impl Router for ContribRouter {
                         peer,
                         datagram.clone(),
                         hop_journal::now_unix_us(),
+                        None,
                     );
-                    handoff_audio_epoch_mesh_datagram(audio_epoch_mesh_tx, peer, datagram);
+                    handoff_audio_epoch_mesh_datagram(audio_epoch_mesh_tx, peer, datagram, None);
                     datagrams = datagrams.saturating_add(1);
                     payload_bytes = payload_bytes.saturating_add(length as u64);
                 }
@@ -14692,26 +14796,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn audio_epoch_normalizer_worker_emits_only_soundkit_v2() {
+    async fn audio_epoch_normalizer_worker_preserves_the_scoped_soundkit_opus_stream() {
         let transport = MultichannelAudioTransportAdapter::udp(1_200);
         let fec = transport.prepare_fec_config(MultichannelAudioFecConfig::default());
         let mut source = MultichannelAudioSender::new(MultichannelAudioSessionConfig {
             fec,
             ..MultichannelAudioSessionConfig::default()
         });
-        let pcm = vec![0x42; 240 * 2 * 2];
+        let opus = vec![0x42; 100];
         let framed = av_contrib::soundkit_v2::frame_soundkit_v2_packet(
             av_contrib::soundkit_v2::SoundKitV2PacketMetadata {
-                encoding: frame_header::EncodingFlag::PCMSigned,
+                encoding: frame_header::EncodingFlag::Opus,
                 frame_count: 240,
                 sample_rate: 48_000,
                 channels: 2,
-                bits_per_sample: 16,
+                bits_per_sample: 0,
                 endianness: frame_header::Endianness::LittleEndian,
                 id: Some(4),
                 pts: Some(960),
             },
-            &pcm,
+            &opus,
         )
         .unwrap();
         let groups = [MultichannelAudioGroup {
@@ -14747,10 +14851,17 @@ mod tests {
             output_tx,
             shutdown_rx,
         ));
+        let gate = test_edge_auth_gate();
+        let ticket = test_edge_ticket(PERM_PUBLISH, 3_001, 0, 42, 1);
+        let session = gate
+            .authorize_b64(&ticket, PERM_PUBLISH, 3_001, unix_now_sec())
+            .unwrap();
+        let udp_publish_grant = Aep1UdpPublishGrant::new(gate, session, 2_001);
         for datagram in input.datagrams {
             input_tx
                 .send(QueuedAudioEpochIngressDatagram {
                     peer,
+                    udp_publish_grant: Some(udp_publish_grant.clone()),
                     bytes: datagram.payload,
                     enqueued_at: Instant::now(),
                 })
@@ -14778,7 +14889,7 @@ mod tests {
         let stream =
             av_contrib::soundkit_v2::SoundKitV2StreamRef::parse(&canonical.groups[0].payload, true)
                 .unwrap();
-        assert_eq!(stream.packets[0].payload, pcm);
+        assert_eq!(stream.packets[0].payload, opus);
     }
 
     #[tokio::test]
@@ -14850,6 +14961,7 @@ mod tests {
             input_tx
                 .send(QueuedAudioEpochIngressDatagram {
                     peer,
+                    udp_publish_grant: None,
                     bytes: bytes.clone(),
                     enqueued_at: Instant::now(),
                 })
@@ -16989,6 +17101,7 @@ mod tests {
                 self.input
                     .send(AudioEpochHlsDatagram {
                         peer,
+                        udp_publish_grant: None,
                         bytes: bytes.clone(),
                         received_unix_us: hop_journal::now_unix_us(),
                     })
@@ -23739,6 +23852,7 @@ mod tests {
 
     #[test]
     fn audio_hot_threads_default_to_one_per_format() {
+        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
         let mut args = audio_hot_args(0);
         args.daw_hls_formats = vec![
             DawHlsFormat::Flac,
@@ -23746,13 +23860,13 @@ mod tests {
             DawHlsFormat::Opus,
             DawHlsFormat::Flac,
         ];
-        assert_eq!(audio_hot_thread_count(&args), 3);
+        // Unpinned with audio_hot_workers == 0 scales across available CPUs.
+        assert_eq!(audio_hot_thread_count(&args), cpus.max(1));
         args.audio_hot_workers = 2;
         assert_eq!(audio_hot_thread_count(&args), 2);
         args.audio_hot_workers = 0;
         args.daw_hls_formats = vec![DawHlsFormat::Opus];
-        assert_eq!(audio_hot_thread_count(&args), 1);
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        assert_eq!(audio_hot_thread_count(&args), cpus.max(1));
         args.daw_hls_formats = vec![DawHlsFormat::Flac, DawHlsFormat::Pcm, DawHlsFormat::Opus];
         args.audio_hot_cpu = i32::try_from(cpus - 1).unwrap();
         assert_eq!(audio_hot_thread_count(&args), 1);
@@ -23787,7 +23901,7 @@ mod tests {
             [
                 Some("audio-hot-1".to_owned()),
                 Some("audio-hot-2".to_owned()),
-                Some("audio-hot-0".to_owned())
+                Some("audio-hot-1".to_owned())
             ]
         );
         let blocking_fifo = spawn_audio_hot_task(Some(&hot), async {

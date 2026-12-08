@@ -58,6 +58,29 @@ pub fn default_flush_on_complete() -> bool {
     DEFAULT_FLUSH_ON_COMPLETE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Default nominal video frame duration in 90 kHz ticks (`0` = unset) so
+/// segmenters can flush frames 1 and 2 immediately without waiting for a
+/// 3-frame warmup when the source frame rate is known (`[P1-10]`).
+static DEFAULT_NOMINAL_VIDEO_FRAME_TICKS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Set the default nominal video frame duration in 90 kHz ticks for new
+/// segmenters (`None` disables the startup nominal seed).
+pub fn set_default_nominal_video_frame_ticks(ticks: Option<u64>) {
+    DEFAULT_NOMINAL_VIDEO_FRAME_TICKS.store(
+        ticks.unwrap_or(0),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// Default nominal video frame duration in 90 kHz ticks, if configured.
+pub fn default_nominal_video_frame_ticks() -> Option<u64> {
+    match DEFAULT_NOMINAL_VIDEO_FRAME_TICKS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        ticks => Some(ticks),
+    }
+}
+
 /// Shortest audio-only part of new segmenters, in microseconds, when it is
 /// not their `min_part_ms`; `u64::MAX` for unset. The contributor sets it
 /// once at start from `--audio-part` (or `--fmp4-part-ms`), so that the
@@ -632,6 +655,10 @@ pub struct Fmp4Segmenter {
     timestamp_base_input: Option<u64>,
     /// Close a video part when the access unit just pushed completes it.
     flush_on_complete: bool,
+    /// Optional configured nominal video frame duration in 90 kHz ticks
+    /// (e.g. `3_000` for 30 fps) used to flush frames 1 and 2 immediately
+    /// instead of waiting for two consecutive observed intervals (`[P1-10]`).
+    nominal_video_frame_ticks: Option<u64>,
     /// Decode time of the last video access unit pushed, as it arrived.
     last_video_dts: Option<u64>,
     /// Distance between the last two video access units.
@@ -755,6 +782,7 @@ impl Fmp4Segmenter {
             warned_no_config: false,
             timestamp_base_input: None,
             flush_on_complete: default_flush_on_complete(),
+            nominal_video_frame_ticks: default_nominal_video_frame_ticks(),
             last_video_dts: None,
             video_frame_ticks: None,
             previous_video_frame_ticks: None,
@@ -795,6 +823,19 @@ impl Fmp4Segmenter {
     /// (`false`, one frame interval later).
     pub fn set_flush_on_complete(&mut self, enabled: bool) {
         self.flush_on_complete = enabled;
+    }
+
+    /// Seed the expected video frame interval in 90 kHz ticks so frames 1 and
+    /// 2 can flush immediately when `flush_on_complete` is enabled.
+    pub fn set_nominal_video_frame_ticks(&mut self, ticks: Option<u64>) {
+        self.nominal_video_frame_ticks = ticks.filter(|&value| value > 0);
+    }
+
+    /// Seed the expected video frame interval from a frame rate in millihertz
+    /// (e.g. `30_000` for 30 fps -> `3_000` ticks).
+    pub fn set_nominal_video_frame_rate_millihertz(&mut self, frame_rate_millihertz: u32) {
+        self.nominal_video_frame_ticks = (frame_rate_millihertz > 0)
+            .then(|| (90_000_000u64 / u64::from(frame_rate_millihertz)).max(1));
     }
 
     /// Set the canonical source epoch for all parts from this segmenter.
@@ -1114,16 +1155,34 @@ impl Fmp4Segmenter {
     }
 
     /// The expected duration of the last frame, whose successor has not
-    /// arrived, when the frame rate can be trusted: the last two intervals
-    /// agree within the tolerance. The shorter of the two, so that the
-    /// declared end does not pass the next frame of a steady source; a
-    /// frame that comes later moves the next part's start back by at most
-    /// the tolerance. After a dropped frame or a stall the intervals differ,
-    /// and the part waits for the next frame as before.
+    /// arrived, when the frame rate can be trusted: either the last two
+    /// observed intervals agree within tolerance, or a nominal frame duration
+    /// is configured (flushing frames 1 and 2 immediately on startup, using
+    /// the observed first delta once frame 2 arrives). After a dropped frame
+    /// or a stall the intervals differ, and the part waits for the next frame
+    /// as before.
     fn steady_frame_ticks(&self) -> Option<u64> {
-        let last = self.video_frame_ticks?;
-        let previous = self.previous_video_frame_ticks?;
-        (last.abs_diff(previous) <= STEADY_FRAME_TOLERANCE_TICKS).then_some(last.min(previous))
+        if let (Some(last), Some(previous)) =
+            (self.video_frame_ticks, self.previous_video_frame_ticks)
+        {
+            return (last.abs_diff(previous) <= STEADY_FRAME_TOLERANCE_TICKS)
+                .then_some(last.min(previous));
+        }
+        if let Some(nominal) = self.nominal_video_frame_ticks {
+            return match self.video_frame_ticks {
+                None => Some(nominal),
+                Some(last) => {
+                    if last.abs_diff(nominal) <= STEADY_FRAME_TOLERANCE_TICKS {
+                        Some(last.min(nominal))
+                    } else if (900..=9_000).contains(&last) {
+                        Some(last)
+                    } else {
+                        None
+                    }
+                }
+            };
+        }
+        None
     }
 
     fn install_h264_config(&mut self, config: Config, signature: H264ConfigSignature) {
@@ -2502,6 +2561,27 @@ mod tests {
             vec![0, 3_000, 6_000, 9_000, 12_000]
         );
         assert!(shapes[0].1 && shapes[1..].iter().all(|shape| !shape.1));
+    }
+
+    #[tokio::test]
+    async fn nominal_frame_rate_flushes_frames_one_and_two_immediately() {
+        let (mut segmenter, publisher) = video_segmenter(33, true);
+        segmenter.set_nominal_video_frame_rate_millihertz(30_000);
+        let frames = [0, 3_000, 6_000, 9_000, 12_000];
+        let parts_after = push_frames(&mut segmenter, &publisher, &frames).await;
+        assert_eq!(parts_after, vec![1, 2, 3, 4, 5]);
+        let timeline = video_timeline(&publisher);
+        assert_parts_join(&timeline);
+        assert_eq!(
+            timeline,
+            vec![
+                (0, 3_000, 0),
+                (3_000, 3_000, 3_000),
+                (6_000, 3_000, 6_000),
+                (9_000, 3_000, 9_000),
+                (12_000, 3_000, 12_000),
+            ]
+        );
     }
 
     #[tokio::test]

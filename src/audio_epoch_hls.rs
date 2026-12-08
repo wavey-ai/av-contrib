@@ -15,6 +15,7 @@
 //! that did not. Input that would put other bytes under a number already
 //! published is not published and is counted ([`OpaqueStreamCounts`]).
 
+use crate::edge_auth_ingest::Aep1UdpPublishGrant;
 use crate::fmp4_bridge::{
     Fmp4PartPublisher, Fmp4Segmenter, PublishedFmp4Part, PublishedOpaquePart, TimestampInput,
     DEFAULT_MIN_PART_MS,
@@ -163,10 +164,29 @@ pub struct RecoveredAudioEpoch {
 pub struct AudioEpochHlsDatagram {
     pub peer: SocketAddr,
     pub bytes: Bytes,
+    pub udp_publish_grant: Option<Aep1UdpPublishGrant>,
     /// Unix microseconds at which the datagram arrived: the kernel's
     /// receive stamp on the DAW media socket (`SO_TIMESTAMPNS`), the read
     /// where there is none.
     pub received_unix_us: u64,
+}
+
+impl AudioEpochHlsDatagram {
+    fn publish_session(&self) -> Option<needletail_edge_auth::AuthorizedSession> {
+        self.udp_publish_grant
+            .as_ref()
+            .map(Aep1UdpPublishGrant::session)
+    }
+
+    fn allows_group(&self, group: &DecodedMultichannelAudioGroup) -> bool {
+        if let Some(grant) = &self.udp_publish_grant {
+            if let Err(error) = grant.check_group(group) {
+                tracing::trace!(peer = %self.peer, %error, "dropped AEP1 group outside its UDP publish grant");
+                return false;
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone)]
@@ -281,13 +301,21 @@ impl RenditionRuntimes {
     pub fn new(handles: Vec<tokio::runtime::Handle>) -> Option<Self> {
         (!handles.is_empty()).then(|| Self {
             handles: handles.into(),
-            next: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            next: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
     /// The runtime of the next rendition worker.
+    ///
+    /// When more than one runtime is present, `handles[0]` stays dedicated to
+    /// UDP ingest and recovery; workers round-robin strictly across
+    /// `handles[1..]`.
     pub fn next_handle(&self) -> &tokio::runtime::Handle {
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.handles.len();
+        if self.handles.len() <= 1 {
+            return &self.handles[0];
+        }
+        let worker_count = self.handles.len() - 1;
+        let index = 1 + (self.next.fetch_add(1, Ordering::Relaxed) % worker_count);
         &self.handles[index]
     }
 
@@ -354,12 +382,20 @@ impl AudioEpochHlsConfig {
 /// Offer a completed epoch to the configured sink without waiting.
 fn share_recovered_epoch(
     config: &AudioEpochHlsConfig,
-    peer: SocketAddr,
+    message: &AudioEpochHlsDatagram,
     epoch: Option<DecodedMultichannelAudioEpoch>,
 ) {
     let (Some(sink), Some(epoch)) = (config.recovered_epochs.as_ref(), epoch) else {
         return;
     };
+    if epoch
+        .groups
+        .iter()
+        .any(|group| !message.allows_group(group))
+    {
+        return;
+    }
+    let peer = message.peer;
     match sink.try_send(RecoveredAudioEpoch {
         peer,
         epoch,
@@ -771,6 +807,7 @@ struct RenditionWorker {
 struct ReceiverState {
     receiver: MultichannelAudioReceiver,
     last_seen: Instant,
+    publish_session: Option<needletail_edge_auth::AuthorizedSession>,
     /// First arrival of each recent AEP1 block, at `block_id %
     /// FIRST_ARRIVAL_BLOCKS`. A block carries one epoch.
     block_first_us: Box<[Option<(u32, u64)>]>,
@@ -791,8 +828,17 @@ impl ReceiverState {
         Self {
             receiver: MultichannelAudioReceiver::new(aep1_session_config()),
             last_seen: now,
+            publish_session: None,
             block_first_us: vec![None; FIRST_ARRIVAL_BLOCKS].into_boxed_slice(),
             timing: SourceTiming::new(),
+        }
+    }
+
+    fn bind_publish_session(&mut self, message: &AudioEpochHlsDatagram, now: Instant) {
+        let publish_session = message.publish_session();
+        if self.publish_session != publish_session {
+            *self = Self::new(now);
+            self.publish_session = publish_session;
         }
     }
 
@@ -1188,6 +1234,7 @@ pub async fn run_audio_epoch_hls_worker(
                     ACTIVE_RECEIVERS.fetch_add(1, Ordering::Relaxed);
                     ReceiverState::new(now)
                 });
+                receiver.bind_publish_session(&message, now);
                 receiver.last_seen = now;
                 let outcome = receiver.push(payload, message.received_unix_us);
                 match outcome {
@@ -1198,7 +1245,7 @@ pub async fn run_audio_epoch_hls_worker(
                             message.received_unix_us,
                             completed_epoch.as_ref(),
                         );
-                        share_recovered_epoch(&config, message.peer, completed_epoch);
+                        share_recovered_epoch(&config, &message, completed_epoch);
                         for (group, times) in completed_groups {
                             WORKER_GROUPS_COMPLETED.fetch_add(1, Ordering::Relaxed);
                             WORKER_RAPTORQ_FRAGMENTS_RECOVERED.fetch_add(
@@ -1219,7 +1266,7 @@ pub async fn run_audio_epoch_hls_worker(
                             } else {
                                 (group, None)
                             };
-                            if !config.formats.contains(&group.payload_kind) {
+                            if !config.formats.contains(&group.payload_kind) || !message.allows_group(&group) {
                                 continue;
                             }
                             if let Ok(stream_id) = rendition_stream_id(
@@ -1262,11 +1309,12 @@ pub async fn run_audio_epoch_hls_worker(
             ACTIVE_RECEIVERS.fetch_add(1, Ordering::Relaxed);
             ReceiverState::new(now)
         });
+        receiver.bind_publish_session(&message, now);
         receiver.last_seen = now;
         let outcome = receiver.push(payload, message.received_unix_us);
         if let Ok((completed_groups, completed_epoch)) = outcome {
             WORKER_DATAGRAMS.fetch_add(1, Ordering::Relaxed);
-            share_recovered_epoch(&config, message.peer, completed_epoch);
+            share_recovered_epoch(&config, &message, completed_epoch);
             for (group, times) in completed_groups {
                 WORKER_GROUPS_COMPLETED.fetch_add(1, Ordering::Relaxed);
                 WORKER_RAPTORQ_FRAGMENTS_RECOVERED.fetch_add(
@@ -1287,7 +1335,7 @@ pub async fn run_audio_epoch_hls_worker(
                 } else {
                     (group, None)
                 };
-                if !config.formats.contains(&group.payload_kind) {
+                if !config.formats.contains(&group.payload_kind) || !message.allows_group(&group) {
                     continue;
                 }
                 if let Err(error) = dispatch_group_to_rendition_worker(
@@ -1764,18 +1812,15 @@ async fn package_group_as_opaque(
     }
     numbers.hand(number);
     let packaged_at_unix_ns = now_unix_ns();
-    if part
-        .anchor
-        .source_time_ns()
-        .saturating_sub(packaged_at_unix_ns)
-        > SOURCE_TIME_AHEAD_NS
-    {
+    let effective_source_time_ns = part.anchor.source_time_ns();
+    if effective_source_time_ns.saturating_sub(packaged_at_unix_ns) > SOURCE_TIME_AHEAD_NS {
         let ahead = count(&segmenter.counters.time_ahead);
         if ahead.is_power_of_two() {
             warn!(
                 stream_id,
                 session_id = group.session_id,
                 pts_samples = group.pts_samples,
+                source_time_ns = effective_source_time_ns,
                 ahead,
                 "AEP1 source time is ahead of this host's clock: published all the same"
             );
@@ -1928,7 +1973,7 @@ fn audio_track_config(
 /// distinguish themselves via `source_epoch` (derived from `session_id`),
 /// while `group_id` is bounded below `OPUS_RENDITION_STREAM_OFFSET` (1000) so
 /// FLAC, Opus, and PCM bands can never overlap.
-fn rendition_stream_id(
+pub(crate) fn rendition_stream_id(
     base_stream_id: u64,
     group_id: u16,
     payload_kind: AudioPayloadKind,
@@ -2270,10 +2315,17 @@ mod tests {
             [
                 "rendition-test-1",
                 "rendition-test-2",
-                "rendition-test-0",
-                "rendition-test-1"
+                "rendition-test-1",
+                "rendition-test-2"
             ]
         );
+        // With only a single runtime, next_handle falls back to handles[0].
+        let single = RenditionRuntimes::new(vec![threads[0].0.clone()]).unwrap();
+        let single_name = single
+            .spawn(async { std::thread::current().name().map(str::to_owned) })
+            .await
+            .unwrap();
+        assert_eq!(single_name.as_deref(), Some("rendition-test-0"));
 
         // A dispatched group starts its worker on the next runtime.
         let captured = Arc::new(CapturingPublisher::default());
@@ -2298,12 +2350,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(workers.len(), 1);
-        // The worker took runtime 2 (the fifth turn): the next is runtime 0.
+        // The worker took runtime 1 (the fifth turn): the next is runtime 2
+        // (handles[0] stays dedicated to UDP ingest/recovery).
         let next = runtimes
             .spawn(async { std::thread::current().name().map(str::to_owned) })
             .await
             .unwrap();
-        assert_eq!(next.as_deref(), Some("rendition-test-0"));
+        assert_eq!(next.as_deref(), Some("rendition-test-2"));
         stop_rendition_workers(workers).await;
         for (_, stop, thread) in threads {
             let _ = stop.send(());
@@ -2378,6 +2431,7 @@ mod tests {
         for datagram in transport.wrap_epoch(encoded).unwrap().datagrams {
             tx.send(AudioEpochHlsDatagram {
                 peer,
+                udp_publish_grant: None,
                 bytes: datagram.payload,
                 received_unix_us: now_unix_us(),
             })
@@ -2461,6 +2515,7 @@ mod tests {
             for datagram in transport.wrap_epoch(encoded).unwrap().datagrams {
                 tx.send(AudioEpochHlsDatagram {
                     peer,
+                    udp_publish_grant: None,
                     bytes: datagram.payload,
                     received_unix_us: now_unix_us(),
                 })
@@ -3643,6 +3698,7 @@ mod tests {
                 sent.push(datagram.clone());
                 tx.send(AudioEpochHlsDatagram {
                     peer,
+                    udp_publish_grant: None,
                     bytes: datagram,
                     received_unix_us: now_unix_us(),
                 })
@@ -3701,10 +3757,27 @@ mod tests {
         let (tx, rx) = channel(256);
         let (_shutdown_tx, shutdown_rx) = watch::channel(());
         let worker = tokio::spawn(run_audio_epoch_hls_worker(config, rx, shutdown_rx));
+        let gate = needletail_edge_auth::EdgeAuthGate::new(
+            needletail_edge_auth::AuthControlSnapshot::with_single_key(1, [0x42; 32]),
+        );
+        let udp_publish_grant = Aep1UdpPublishGrant::new(
+            gate,
+            needletail_edge_auth::AuthorizedSession {
+                tenant_id: 42,
+                stream_id: 2060,
+                session_id: 17,
+                perms: needletail_edge_auth::PERM_PUBLISH,
+                flags: 0,
+                exp_sec: (crate::edge_auth_ingest::unix_now_sec() + 60) as u32,
+                grant_epoch: 1,
+            },
+            60,
+        );
         for epoch_id in 3..6 {
             for datagram in soundkit_pcm_epoch(&mut sender, &transport, epoch_id) {
                 tx.send(AudioEpochHlsDatagram {
                     peer,
+                    udp_publish_grant: Some(udp_publish_grant.clone()),
                     bytes: datagram,
                     received_unix_us: now_unix_us(),
                 })

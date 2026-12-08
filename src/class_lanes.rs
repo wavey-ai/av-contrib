@@ -283,16 +283,17 @@ fn unpin_current_thread() -> io::Result<()> {
     Ok(())
 }
 
-/// Audio hot threads for `formats` renditions when the first is pinned to
-/// `first_cpu` of a host with `cpus` CPUs: one per format, as many as the
-/// CPUs from `first_cpu` on hold (each thread has a CPU of its own), at
-/// least one.
-pub fn auto_audio_hot_threads(formats: usize, first_cpu: Option<usize>, cpus: usize) -> usize {
-    let formats = formats.max(1);
-    match first_cpu {
-        Some(cpu) if cpu < cpus => formats.min(cpus - cpu),
-        _ => formats,
-    }
+/// Audio hot threads when the first is pinned to `first_cpu` of a host with
+/// `cpus` CPUs: scale across the available CPUs from `first_cpu` onward so
+/// multi-track workloads are not capped at the number of configured formats
+/// (`handles[0]` stays dedicated to UDP ingest and recovery while
+/// `handles[1..]` run rendition workers), always at least one.
+pub fn auto_audio_hot_threads(_formats: usize, first_cpu: Option<usize>, cpus: usize) -> usize {
+    let available = match first_cpu {
+        Some(cpu) => cpus.saturating_sub(cpu),
+        None => cpus,
+    };
+    available.max(1)
 }
 
 #[cfg(target_os = "linux")]
@@ -438,14 +439,19 @@ mod tests {
 
     #[test]
     fn audio_hot_threads_are_one_per_format_within_the_cpus_left() {
-        // flac, pcm and opus on a 4-CPU contributor from CPU 2: CPUs 2, 3.
+        // On a 4-CPU contributor from CPU 2: CPUs 2, 3.
         assert_eq!(auto_audio_hot_threads(3, Some(2), 4), 2);
-        assert_eq!(auto_audio_hot_threads(3, Some(2), 8), 3);
-        assert_eq!(auto_audio_hot_threads(1, Some(2), 8), 1);
-        assert_eq!(auto_audio_hot_threads(0, Some(2), 8), 1);
-        // Not pinned, or pinned beyond the CPUs: one per format.
-        assert_eq!(auto_audio_hot_threads(3, None, 2), 3);
-        assert_eq!(auto_audio_hot_threads(3, Some(9), 4), 3);
+        // On an 8-CPU contributor from CPU 2: scales across CPUs 2..8 (6 threads),
+        // not capped at formats = 3.
+        assert_eq!(auto_audio_hot_threads(3, Some(2), 8), 6);
+        assert_eq!(auto_audio_hot_threads(1, Some(2), 8), 6);
+        assert_eq!(auto_audio_hot_threads(0, Some(2), 8), 6);
+        // Unpinned: scales across available CPUs (at least 1).
+        assert_eq!(auto_audio_hot_threads(3, None, 2), 2);
+        assert_eq!(auto_audio_hot_threads(3, None, 8), 8);
+        assert_eq!(auto_audio_hot_threads(3, None, 0), 1);
+        // Pinned beyond the CPUs: saturates to at least 1.
+        assert_eq!(auto_audio_hot_threads(3, Some(9), 4), 1);
     }
 
     #[cfg(target_os = "linux")]

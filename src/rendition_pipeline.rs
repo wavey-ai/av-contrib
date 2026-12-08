@@ -8,10 +8,15 @@ use playlists::Playlists;
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info, warn};
+
+/// Minimum interval between forced IDR keyframes requested by external join
+/// events (e.g. `RLD1`), preventing join bursts from collapsing video quality.
+pub const MIN_IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 
 /// MPEG-TS stream_type for ITU-T Rec. H.265 / HEVC video.
 pub const PSI_STREAM_H265: u8 = 0x24;
@@ -302,6 +307,10 @@ pub trait VideoTranscoderSession {
         data: Vec<u8>,
         timing: VideoFrameTiming,
     ) -> Result<(u64, Vec<EncodedRenditionFrame>), String>;
+
+    /// Request an immediate IDR / keyframe on the next encoded video frame
+    /// across active renditions (e.g. on an `RLD1` viewer join event).
+    fn request_idr(&mut self) {}
 
     /// Drain all buffered frames from decoder and encoders at session end or
     /// before reconfiguring for a new source resolution/codec.
@@ -718,6 +727,23 @@ impl AccessUnitSink for PipelineAccessUnitSink {
 pub struct StartedRenditionPipeline {
     pub sink: Arc<dyn AccessUnitSink>,
     pub telemetry: Arc<TranscoderTelemetry>,
+    /// Set to `true` by `RLD1` viewer join events to request an immediate IDR
+    /// keyframe on the next video frame (rate-limited to `MIN_IDR_REQUEST_INTERVAL`).
+    pub idr_requested: Arc<AtomicBool>,
+}
+
+impl StartedRenditionPipeline {
+    /// Request an immediate IDR keyframe on the next transcoded video frame
+    /// across active renditions (rate-limited inside the transcoder worker).
+    pub fn request_idr(&self) {
+        self.idr_requested.store(true, Ordering::Release);
+    }
+
+    /// Shareable atomic flag handle for triggering on-demand IDR keyframes from
+    /// relay demand listeners without holding the full pipeline struct.
+    pub fn idr_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.idr_requested)
+    }
 }
 
 /// Start a transport-agnostic video rendition pipeline backed by `backend`.
@@ -747,6 +773,7 @@ pub async fn start_rendition_pipeline(
     }
 
     let telemetry = Arc::new(TranscoderTelemetry::new(&config));
+    let idr_requested = Arc::new(AtomicBool::new(false));
     let (input_tx, mut input_rx) = mpsc::channel::<PipelineCommand>(config.queue_capacity);
     let (event_tx, mut event_rx) =
         mpsc::channel::<RenditionEvent>(config.queue_capacity.saturating_mul(2).max(16));
@@ -755,6 +782,7 @@ pub async fn start_rendition_pipeline(
     let packaging_targets = targets.clone();
     let packaging_playlists = playlists.clone();
     let packaging_publisher = publisher.clone();
+    let packaging_frame_rate_millihertz = config.frame_rate_millihertz;
     tokio::spawn(async move {
         let mut current_timestamp_input = TimestampInput::Ticks90Khz;
         let mut segmenters: Vec<Fmp4Segmenter> = Vec::new();
@@ -780,6 +808,7 @@ pub async fn start_rendition_pipeline(
                         current_timestamp_input,
                         min_part_ms,
                         source_epoch,
+                        packaging_frame_rate_millihertz,
                     );
                     session_active = true;
                 }
@@ -795,6 +824,7 @@ pub async fn start_rendition_pipeline(
                             current_timestamp_input,
                             min_part_ms,
                             None,
+                            packaging_frame_rate_millihertz,
                         );
                     }
                     session_active = true;
@@ -811,6 +841,7 @@ pub async fn start_rendition_pipeline(
                             current_timestamp_input,
                             min_part_ms,
                             None,
+                            packaging_frame_rate_millihertz,
                         );
                     }
                     session_active = true;
@@ -841,6 +872,7 @@ pub async fn start_rendition_pipeline(
 
     let worker_config = config.clone();
     let worker_telemetry = telemetry.clone();
+    let worker_idr_requested = Arc::clone(&idr_requested);
     tokio::task::spawn_blocking(move || {
         let mut ready_tx = Some(ready_tx);
         let result = (|| -> Result<(), String> {
@@ -859,6 +891,8 @@ pub async fn start_rendition_pipeline(
             let mut active_session: Option<(SourceVideoFormat, Box<dyn VideoTranscoderSession>)> =
                 None;
             let mut active_session_token: Option<u64> = None;
+            let mut session_timestamp_input = TimestampInput::Ticks90Khz;
+            let mut last_forced_idr: Option<Instant> = None;
             let mut pending_audio: VecDeque<AccessUnit> = VecDeque::new();
             let mut last_emitted_video_pts: Vec<Option<u64>> =
                 vec![None; worker_config.renditions.len()];
@@ -870,11 +904,16 @@ pub async fn start_rendition_pipeline(
                         timestamp_input,
                         source_epoch,
                     } => {
+                        let max_video_lag_ticks = max_video_lag_units(
+                            session_timestamp_input,
+                            worker_config.frame_rate_millihertz,
+                        );
                         if let Some((_, mut session)) = active_session.take() {
                             if let Err(error) = flush_and_emit(
                                 session.as_mut(),
                                 &mut pending_audio,
                                 &mut last_emitted_video_pts,
+                                max_video_lag_ticks,
                                 &event_tx,
                                 &worker_telemetry,
                             ) {
@@ -883,6 +922,7 @@ pub async fn start_rendition_pipeline(
                             }
                         }
                         active_session_token = Some(session_token);
+                        session_timestamp_input = timestamp_input;
                         pending_audio.clear();
                         last_emitted_video_pts.fill(None);
                         worker_telemetry
@@ -904,11 +944,16 @@ pub async fn start_rendition_pipeline(
                         }
                         active_session_token = None;
                         worker_telemetry.set_state("flushing");
+                        let max_video_lag_ticks = max_video_lag_units(
+                            session_timestamp_input,
+                            worker_config.frame_rate_millihertz,
+                        );
                         if let Some((_, mut session)) = active_session.take() {
                             if let Err(error) = flush_and_emit(
                                 session.as_mut(),
                                 &mut pending_audio,
                                 &mut last_emitted_video_pts,
+                                max_video_lag_ticks,
                                 &event_tx,
                                 &worker_telemetry,
                             ) {
@@ -1001,10 +1046,15 @@ pub async fn start_rendition_pipeline(
                                         to_codec = desired_source.codec.as_str(),
                                         "reconfiguring video rendition session for live source change"
                                     );
+                                    let max_video_lag_ticks = max_video_lag_units(
+                                        session_timestamp_input,
+                                        worker_config.frame_rate_millihertz,
+                                    );
                                     if let Err(error) = flush_and_emit(
                                         session.as_mut(),
                                         &mut pending_audio,
                                         &mut last_emitted_video_pts,
+                                        max_video_lag_ticks,
                                         &event_tx,
                                         &worker_telemetry,
                                     ) {
@@ -1070,6 +1120,13 @@ pub async fn start_rendition_pipeline(
                                 let (_, session) = active_session
                                     .as_mut()
                                     .expect("active session must be open");
+                                if should_dispatch_idr_request(
+                                    &worker_idr_requested,
+                                    &mut last_forced_idr,
+                                    Instant::now(),
+                                ) {
+                                    session.request_idr();
+                                }
                                 let active_mask = session.active_rendition_mask().to_vec();
                                 let res = session.push_video_frame(video_bytes, timing);
                                 (active_mask, res)
@@ -1090,15 +1147,21 @@ pub async fn start_rendition_pipeline(
                                     .decoded_frames
                                     .fetch_add(decoded_count, Ordering::Relaxed);
                             }
+                            let max_video_lag_ticks = max_video_lag_units(
+                                session_timestamp_input,
+                                worker_config.frame_rate_millihertz,
+                            );
                             emit_encoded_frames(
                                 emitted,
                                 &active_mask,
                                 &mut last_emitted_video_pts,
                                 &mut pending_audio,
+                                max_video_lag_ticks,
                                 &event_tx,
                                 &worker_telemetry,
                             )?;
                         } else if is_supported_audio(access_unit.stream_type) {
+                            let newest_audio_pts = access_unit.pts;
                             if pending_audio.len() >= worker_config.queue_capacity {
                                 pending_audio.pop_front();
                                 worker_telemetry
@@ -1107,16 +1170,38 @@ pub async fn start_rendition_pipeline(
                                 warn!("rendition audio alignment queue reached its bound");
                             }
                             pending_audio.push_back(access_unit);
+                            // Bound audio hold even when all transcoded video
+                            // rungs are temporarily lagging behind ingest by
+                            // more than one video frame (`[P0-05]`).
+                            let max_video_lag_ticks = max_video_lag_units(
+                                session_timestamp_input,
+                                worker_config.frame_rate_millihertz,
+                            );
+                            let bounded_cutoff = newest_audio_pts.saturating_sub(max_video_lag_ticks);
+                            while pending_audio
+                                .front()
+                                .is_some_and(|audio| audio.pts <= bounded_cutoff)
+                            {
+                                let audio = pending_audio.pop_front().expect("front was present");
+                                event_tx
+                                    .blocking_send(RenditionEvent::Audio(audio))
+                                    .map_err(|_| "rendition packaging stopped".to_owned())?;
+                            }
                         }
                     }
                 }
             }
 
             if let Some((_, mut session)) = active_session.take() {
+                let max_video_lag_ticks = max_video_lag_units(
+                    session_timestamp_input,
+                    worker_config.frame_rate_millihertz,
+                );
                 let _ = flush_and_emit(
                     session.as_mut(),
                     &mut pending_audio,
                     &mut last_emitted_video_pts,
+                    max_video_lag_ticks,
                     &event_tx,
                     &worker_telemetry,
                 );
@@ -1140,6 +1225,7 @@ pub async fn start_rendition_pipeline(
     Ok(StartedRenditionPipeline {
         sink: Arc::new(PipelineAccessUnitSink::new(input_tx)),
         telemetry,
+        idr_requested,
     })
 }
 
@@ -1150,6 +1236,7 @@ fn build_segmenters(
     timestamp_input: TimestampInput,
     min_part_ms: u32,
     source_epoch: Option<u64>,
+    frame_rate_millihertz: u32,
 ) -> Vec<Fmp4Segmenter> {
     targets
         .iter()
@@ -1162,6 +1249,7 @@ fn build_segmenters(
                 min_part_ms,
                 publisher.clone(),
             );
+            segmenter.set_nominal_video_frame_rate_millihertz(frame_rate_millihertz);
             let session_epoch = publisher
                 .begin_ingest_session(target.spec.stream_id)
                 .or(source_epoch);
@@ -1197,11 +1285,37 @@ fn select_active_targets(
         .collect()
 }
 
+fn max_video_lag_units(timestamp_input: TimestampInput, frame_rate_millihertz: u32) -> u64 {
+    let fps_mhz = u64::from(frame_rate_millihertz.max(1));
+    match timestamp_input {
+        TimestampInput::Ticks90Khz => (90_000_000u64 / fps_mhz).max(1),
+        TimestampInput::Millis | TimestampInput::MillisAbsolute => (1_000_000u64 / fps_mhz).max(1),
+    }
+}
+
+fn should_dispatch_idr_request(
+    idr_requested: &AtomicBool,
+    last_forced_idr: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !idr_requested.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    if last_forced_idr
+        .is_some_and(|prev| now.saturating_duration_since(prev) < MIN_IDR_REQUEST_INTERVAL)
+    {
+        return false;
+    }
+    *last_forced_idr = Some(now);
+    true
+}
+
 fn emit_encoded_frames(
     emitted: Vec<EncodedRenditionFrame>,
     active_mask: &[bool],
     last_emitted_video_pts: &mut [Option<u64>],
     pending_audio: &mut VecDeque<AccessUnit>,
+    max_video_lag_ticks: u64,
     event_tx: &mpsc::Sender<RenditionEvent>,
     telemetry: &TranscoderTelemetry,
 ) -> Result<(), String> {
@@ -1227,6 +1341,7 @@ fn emit_encoded_frames(
 
     let mut active_rungs = 0usize;
     let mut min_emitted_pts: Option<u64> = None;
+    let mut max_emitted_pts: Option<u64> = None;
     let mut all_active_emitted = true;
     for (index, &active) in active_mask.iter().enumerate() {
         if !active {
@@ -1236,15 +1351,24 @@ fn emit_encoded_frames(
         match last_emitted_video_pts.get(index).copied().flatten() {
             Some(pts) => {
                 min_emitted_pts = Some(min_emitted_pts.map_or(pts, |prev| prev.min(pts)));
+                max_emitted_pts = Some(max_emitted_pts.map_or(pts, |prev| prev.max(pts)));
             }
             None => {
                 all_active_emitted = false;
-                break;
             }
         }
     }
-    if active_rungs > 0 && all_active_emitted {
-        if let Some(audio_cutoff) = min_emitted_pts {
+    if active_rungs > 0 {
+        // Never delay audio behind a stalled or lagging transcoded video rung
+        // by more than `max_video_lag_ticks` (1 video frame, `[P0-05]`).
+        let bounded_cutoff = max_emitted_pts.map(|max_pts| max_pts.saturating_sub(max_video_lag_ticks));
+        let audio_cutoff = match (all_active_emitted.then_some(min_emitted_pts).flatten(), bounded_cutoff) {
+            (Some(min_pts), Some(bound)) => Some(min_pts.max(bound)),
+            (Some(min_pts), None) => Some(min_pts),
+            (None, Some(bound)) => Some(bound),
+            (None, None) => None,
+        };
+        if let Some(audio_cutoff) = audio_cutoff {
             while pending_audio
                 .front()
                 .is_some_and(|audio| audio.pts <= audio_cutoff)
@@ -1263,6 +1387,7 @@ fn flush_and_emit(
     session: &mut dyn VideoTranscoderSession,
     pending_audio: &mut VecDeque<AccessUnit>,
     last_emitted_video_pts: &mut [Option<u64>],
+    max_video_lag_ticks: u64,
     event_tx: &mpsc::Sender<RenditionEvent>,
     telemetry: &TranscoderTelemetry,
 ) -> Result<(), String> {
@@ -1273,6 +1398,7 @@ fn flush_and_emit(
         &active_mask,
         last_emitted_video_pts,
         pending_audio,
+        max_video_lag_ticks,
         event_tx,
         telemetry,
     )?;
@@ -1586,6 +1712,7 @@ mod tests {
         ]);
 
         // Rung 0 emits PTS 90_000 first; rung 1 has not emitted yet, so audio stays buffered.
+        let max_video_lag_ticks = max_video_lag_units(TimestampInput::Ticks90Khz, 30_000);
         emit_encoded_frames(
             vec![EncodedRenditionFrame {
                 rendition_index: 0,
@@ -1601,6 +1728,7 @@ mod tests {
             &active_mask,
             &mut last_pts,
             &mut pending_audio,
+            max_video_lag_ticks,
             &tx,
             &telemetry,
         )
@@ -1623,6 +1751,7 @@ mod tests {
             &active_mask,
             &mut last_pts,
             &mut pending_audio,
+            max_video_lag_ticks,
             &tx,
             &telemetry,
         )
@@ -1635,6 +1764,117 @@ mod tests {
             drained += 1;
         }
         assert_eq!(drained, 3); // 2 video + 1 aligned audio
+    }
+
+    #[test]
+    fn audio_hold_is_bounded_when_one_transcoded_rung_lags() {
+        let config = RenditionPipelineConfig {
+            source_stream_id: 1,
+            backend: TranscodeBackendKind::Passthrough,
+            source_width: 1_920,
+            source_height: 1_080,
+            auto_probe_source: true,
+            frame_rate_millihertz: 30_000,
+            bit_depth: 8,
+            hardware_id: None,
+            multicore_joint_mode: false,
+            queue_capacity: 16,
+            derived_only: false,
+            ingest_protocols: vec!["srt"],
+            renditions: vec![
+                "101:1280x720:3500000:4000000".parse().unwrap(),
+                "102:854x480:1500000:2000000".parse().unwrap(),
+            ],
+        };
+        let telemetry = TranscoderTelemetry::new(&config);
+        let (tx, mut rx) = mpsc::channel(16);
+        let active_mask = [true, true];
+        let mut last_pts = [Some(90_000), None];
+        let mut pending_audio = VecDeque::from([
+            AccessUnit {
+                key: true,
+                pts: 90_000,
+                dts: 90_000,
+                data: Bytes::from_static(&[0xff, 0xf1]),
+                stream_type: PSI_STREAM_AAC,
+                id: 1,
+            },
+            AccessUnit {
+                key: true,
+                pts: 93_000,
+                dts: 93_000,
+                data: Bytes::from_static(&[0xff, 0xf1]),
+                stream_type: PSI_STREAM_AAC,
+                id: 2,
+            },
+            AccessUnit {
+                key: true,
+                pts: 96_000,
+                dts: 96_000,
+                data: Bytes::from_static(&[0xff, 0xf1]),
+                stream_type: PSI_STREAM_AAC,
+                id: 3,
+            },
+        ]);
+        let max_video_lag_ticks = max_video_lag_units(TimestampInput::Ticks90Khz, 30_000);
+        // Rung 0 advances to 96_000 while rung 1 is stalled (None): audio <= 93_000 must drain!
+        emit_encoded_frames(
+            vec![EncodedRenditionFrame {
+                rendition_index: 0,
+                access_unit: AccessUnit {
+                    key: false,
+                    pts: 96_000,
+                    dts: 96_000,
+                    data: Bytes::from_static(&[0, 0, 0, 1, 0x41]),
+                    stream_type: PSI_STREAM_H264,
+                    id: 12,
+                },
+            }],
+            &active_mask,
+            &mut last_pts,
+            &mut pending_audio,
+            max_video_lag_ticks,
+            &tx,
+            &telemetry,
+        )
+        .unwrap();
+        assert_eq!(pending_audio.len(), 1);
+        assert_eq!(pending_audio.front().unwrap().pts, 96_000);
+        let mut drained_audio = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, RenditionEvent::Audio(_)) {
+                drained_audio += 1;
+            }
+        }
+        assert_eq!(drained_audio, 2);
+    }
+
+    #[test]
+    fn idr_on_demand_requests_are_rate_limited() {
+        let flag = AtomicBool::new(false);
+        let mut last = None;
+        let t0 = Instant::now();
+        assert!(!should_dispatch_idr_request(&flag, &mut last, t0));
+
+        flag.store(true, Ordering::Release);
+        assert!(should_dispatch_idr_request(&flag, &mut last, t0));
+        assert!(!flag.load(Ordering::Acquire));
+
+        // Second request within 250 ms is suppressed.
+        flag.store(true, Ordering::Release);
+        assert!(!should_dispatch_idr_request(
+            &flag,
+            &mut last,
+            t0 + Duration::from_millis(100)
+        ));
+
+        // Request at >= 250 ms is honored.
+        flag.store(true, Ordering::Release);
+        assert!(should_dispatch_idr_request(
+            &flag,
+            &mut last,
+            t0 + MIN_IDR_REQUEST_INTERVAL
+        ));
     }
 
     #[tokio::test]

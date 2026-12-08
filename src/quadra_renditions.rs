@@ -65,13 +65,19 @@ mod linux {
     use playlists::Playlists;
     use std::collections::VecDeque;
     use std::convert::Infallible;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
     use xcoder_quadra::{
         init, XcoderDecoder, XcoderDecoderCodec, XcoderDecoderConfig, XcoderDecoderInputFrame,
         XcoderEncoder, XcoderEncoderCodec, XcoderEncoderConfig, XcoderHardwareFrame,
         XcoderPixelFormat, XcoderScaler, XcoderScalerConfig,
     };
     use tracing::warn;
+
+    /// Minimum spacing between on-demand IDR keyframes (e.g. triggered by `RLD1`
+    /// viewer join demand) so join bursts cannot starve rate control.
+    const MIN_IDR_REQUEST_INTERVAL: Duration = Duration::from_millis(250);
 
     static QUADRA_INIT: OnceLock<Result<(), String>> = OnceLock::new();
 
@@ -265,6 +271,8 @@ mod linux {
                 pending_video: VecDeque::new(),
                 last_timing: None,
                 frame_duration_90k,
+                idr_requested: AtomicBool::new(false),
+                last_forced_idr: None,
             }))
         }
     }
@@ -283,9 +291,25 @@ mod linux {
         pending_video: VecDeque<VideoFrameTiming>,
         last_timing: Option<VideoFrameTiming>,
         frame_duration_90k: u64,
+        idr_requested: AtomicBool,
+        last_forced_idr: Option<Instant>,
     }
 
     impl NetintQuadraSession {
+        fn take_forced_idr(&mut self) -> bool {
+            if !self.idr_requested.swap(false, Ordering::AcqRel) {
+                return false;
+            }
+            let now = Instant::now();
+            if self
+                .last_forced_idr
+                .is_some_and(|prev| now.saturating_duration_since(prev) < MIN_IDR_REQUEST_INTERVAL)
+            {
+                return false;
+            }
+            self.last_forced_idr = Some(now);
+            true
+        }
         fn resolve_decoded_timing(&mut self, decoded_pts_raw: i64) -> VideoFrameTiming {
             let matched = match u64::try_from(decoded_pts_raw) {
                 Ok(decoded_pts) => take_matching_timing(&mut self.pending_video, decoded_pts),
@@ -325,6 +349,7 @@ mod linux {
             out: &mut Vec<EncodedRenditionFrame>,
         ) -> Result<(), String> {
             let timing = self.resolve_decoded_timing(hardware_frame.pts);
+            let force_idr = self.take_forced_idr();
             for (rendition_index, maybe_encoding) in self.encodings.iter_mut().enumerate() {
                 let Some(encoding) = maybe_encoding else {
                     continue;
@@ -333,7 +358,7 @@ mod linux {
                     .scaler
                     .scale(&hardware_frame)
                     .map_err(|error| format!("Quadra scale failed: {error}"))?;
-                let frame_type = if timing.key {
+                let frame_type = if timing.key || force_idr {
                     EncodedFrameType::Key
                 } else {
                     EncodedFrameType::Auto
@@ -368,6 +393,10 @@ mod linux {
             &self.active_mask
         }
 
+        fn request_idr(&mut self) {
+            self.idr_requested.store(true, Ordering::Release);
+        }
+
         fn push_video_frame(
             &mut self,
             data: Vec<u8>,
@@ -390,6 +419,16 @@ mod linux {
             // popped (for example if the VPU write ring was momentarily full).
             // Never call `try_read_decoded_frame` once `pending_len() == 0` so
             // `SharedDecoderInput::next()` never returns `None` prematurely.
+            //
+            // Note (companion `wavey-ai/av-rs` change for `[P0-05]`):
+            // To eliminate the remaining +2-frame VPU polling lag on Linux
+            // Quadra hosts, apply the companion 2-line low-delay changes in
+            // `wavey-ai/av-rs`:
+            //   1. `xcoder-quadra/src/decoder.rs:L251`: set `decoder_low_delay = 1`
+            //      and poll `ni_device_session_read_hwdesc` post-write (150 us
+            //      backoff up to 6 ms) before returning from `try_read_decoded_frame`.
+            //   2. `xcoder-quadra/src/encoder.rs:L327,L537-L547`: set `low_delay_mode = 1`
+            //      and call `try_reading_encoded_frames()` after `try_write_frame_data_io`.
             const MAX_BACKPRESSURE_STEPS: usize = 32;
             for _ in 0..MAX_BACKPRESSURE_STEPS {
                 if self.decoder_input.pending_len() == 0 {
