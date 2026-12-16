@@ -24,6 +24,7 @@ pub mod stall_journal;
 pub mod synchronized_stem_ingress;
 pub mod talkback_publish;
 pub mod udp_batch;
+pub mod wavey_rt_uplink;
 
 use access_unit::{detect_audio, h264, AudioType};
 #[cfg(test)]
